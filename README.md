@@ -73,7 +73,11 @@ ran into setting these games up, especially on Linux (details in
   one. `patches/wal/0007` makes Alt+F4 end it, as Stop does. It also
   crashed now and then about 13 s in, or on Start at the card cleaning
   screen: the global holding its texture class could be cleared while the
-  class was in use. `patches/wal/0008` puts it back.
+  class was in use. `patches/wal/0008` puts it back. And closing it while
+  it wrote the card, after a race, left a half-written card that the next
+  start turned down: `patches/wal/0009` saves the card only with a whole
+  write in it (the one before kept as `card.ic.bak`), and Alt+F4 waits for
+  the write to finish.
 - **Season 5's first boot**: the launcher sees the cabinet's system file
   appear and starts the game again by itself.
 - **Sound that doesn't crash**: the Wine prefix gets Microsoft's XAudio2

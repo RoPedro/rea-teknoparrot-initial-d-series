@@ -451,6 +451,79 @@ Alt+F4 patch (0007) was not the cause.
   from the start and Start pressed on the card cleaning screen (the
   `adopt-globals: … set to it` line shows the repair); ID6 / ID7.
 
+### Initial D 8's card cut by Alt+F4 during its write (2026-11-29)
+
+On the Windows 11 PC with 0.6.7: the owner closed ID8 with Alt+F4 on the
+distance-driven screen after a race. The next start offered a new card
+(game log `seqUserEntry` → `seqCreateCard`) for the owner's card.
+
+- That screen is where the game writes the RFID card. The saved chip
+  (`sv/card.ic`, 17:23, kept in `mods/spike/save-backup-20261129-173842`):
+  counters at 0x30 `FFE7 FFE8 FFF0 FFE8`, counter 0 one lower than counters
+  1 and 3. picodaemon decrements counter 0 before writing the player data
+  and counter 1 after (the RingEdge payload's `rfid.rs`), so a cut write.
+  The owner's card was repaired by hand the same day (counters 1 and 3 to
+  `FFE7`; `mods/spike/card-repair/card.ic`), and a 96 s start afterwards
+  served it as a known card (check-in: `ED`, `8D 00 08`, `CD`, `8D 00 09`,
+  `CD`, `F7`, no counter change).
+- Cause: the payload's card daemon wrote `card.ic` after every `D1`
+  sub-command that changed the chip, so the file always held the chip as it
+  was that moment. `patches/wal/0007` ends the game with `TerminateProcess`
+  on Alt+F4, and the daemon (picodaemon with the payload) dies with it (a job
+  object): whatever part of the write had come in stayed in the file. The
+  launcher's Stop, or a crash, could cut it the same way.
+- Fix: `patches/wal/0009`, in windowsarcadeloader's RingEdge payload,
+  always on (no profile option):
+  - `rfid.rs`: `Chip::save` writes the file only when the chip is complete:
+    the run of write sub-commands (`ED`, `8D`, `CD`, `6D`) is over (the next
+    other `D1` sub-command or any other reader command, `card.rs`) and
+    counter 0 equals counter 1. Until then the file keeps the last complete
+    card (logged once: `card: a write is going on (counter 0 …, counter 1
+    …): … keeps the last complete card`). Each save writes `card.ic.tmp`,
+    copies the old file to `card.ic.bak` and renames `.tmp` over `card.ic`,
+    so a stop in the middle of a save leaves the file whole. A loaded card
+    whose counters differ is logged (`its last write was cut`).
+  - `card.rs` + `payload-common` `window.rs`: while the chip has changes not
+    in its file, the daemon sets a named event
+    (`Local\wal-ringedge-card-<hash of the game's folder>`). In the game,
+    `window::hold_close` makes a close request (`WAL_WINDOW_CLOSE`) wait for
+    it: the request is swallowed, the game keeps running, and a thread ends
+    it once the event is clear or after 30 s (`close_request::HOLD_LIMIT`:
+    one unit per reader poll, about 120 ms, and 240 units of player data
+    would take about 30 s). Logged: `window: the card's write is not
+    finished: the game ends once it is`, then `window: waited N ms for the
+    card's write: finished` (or `still not finished`). Later close requests
+    are ignored while it waits. With no pending write (most of the time)
+    Alt+F4 ends the game at once, as before.
+  - The launcher (`initiald-core` `saves.rs`) mirrors `card.ic.bak` into
+    `saves/id8/` with the rest of `sv/` (a player can put it back as
+    `card.ic`), and leaves a stray `card.ic.tmp` out.
+- Tests: `rfid.rs` (built through `.work/card-harness`, the payload crate
+  has 32-bit inline asm and this PC has no i686 target): picodaemon's
+  end-of-session write (auth, counter 0 down, two units of player data,
+  counters 1 and 3 down, carrier off) cut after each step from counter 0
+  down to the last decrement: the file stays the card before the write and
+  loads with matching counters; the whole write is saved once its run ends,
+  with the old card in `card.ic.bak`; the check-in write (no counters) is
+  saved at the next other command; a new blank card is only saved once
+  written. With the guard turned off, all four fail. `close_request.rs`:
+  the hold's wait (done at once, after 3 checks, the limit). The ID8 saves
+  rules (`card.ic.bak` kept, `card.ic.tmp` not). `payload-common` builds
+  and its tests pass on x86-64 Windows; the RingEdge payload type-checks
+  there (`cargo check`). 0001–0009 apply in order to the pinned commit.
+- Not checked yet: anything in the game. Needs a CI build (the 32-bit
+  payload) and, on the Windows PC (the owner told first), Alt+F4 on the
+  distance screen: `wal-ringedge.log` should show the hold and then
+  `card: sv\card.ic written (counters …)` with counters 0 and 1 equal,
+  and the next start should serve the card (no `seqCreateCard`). Also not
+  known: which sub-commands picodaemon sends between the counter
+  decrements (the log of the cut session was overwritten; a status `20`
+  or a read there ends the run early, which is harmless while counter 0
+  differs from counter 1); whether the game or its server box keeps the
+  card's counter elsewhere and minds a card one write older (with the
+  cut card it offered a new one anyway). ID6 / ID7 use the same reader
+  code; not run.
+
 ## On the SDK's hub pieces (rea-launcher-sdk v0.10.0, 2026-11-17)
 
 The launcher moved onto the SDK's shared hub code (window, command line,
@@ -492,7 +565,7 @@ run's private null sink `probe-null`; none on the desktop's server.
 | Stop (the window's Stop button, `--seconds`, SIGINT/SIGTERM to `initiald-launcher --play`: one stop flag) | ID6, ID1, ID5 above: everything the session started is gone, 0 leftovers. Linux, Flycast: only Flycast is asked first (gamescope's reaper used to kill it before it saved: the save now lands, `nvmem` written at the stop) |
 | The game itself closes (the player closes the game's window; here SIGTERM to Flycast, or to `id6_dump_.exe`) | ID1 after 77 s, ID6 after 103 s: Flycast saved (`nvmem`), windowsarcadeloader ended with its game, then gamescope 3.17 crashed on its own way out (`SIGSEGV`, also before this change; nothing of the game left); 0 leftovers, no "couldn't start" message (it ran longer than 20 s) |
 | Quit from the game's menu | none of these arcade games has one |
-| Alt+F4 on the game's window (Windows) | ID8 on 0.6.6: ignored (see "Initial D 8 ignoring Alt+F4"); with `patches/wal/0007` it ends the game: exit code 0, 0 leftovers, saves written (a quit within 20 s is still reported as a failed start) |
+| Alt+F4 on the game's window (Windows) | ID8 on 0.6.6: ignored (see "Initial D 8 ignoring Alt+F4"); with `patches/wal/0007` it ends the game: exit code 0, 0 leftovers, saves written (a quit within 20 s is still reported as a failed start). On the distance screen it cut the card's write (see "Initial D 8's card cut by Alt+F4"); with `patches/wal/0009` it waits for the write first (not run yet) |
 | The launcher's window closed (or Alt+F4) while a game runs | the window stops the game first and closes once it has ended (headless window test `closing_the_window_stops_the_game_first`) |
 | The launcher killed (`kill -9` while the game runs) | ID1, ID5, ID6 (feat/hub 860e4da): every process of the session (5, 7 and 20 of them: gamescope, bwrap, Flycast / lindbergh-loader / windowsarcadeloader, Wine and its services) gone within 12 s |
 

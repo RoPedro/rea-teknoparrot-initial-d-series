@@ -11,6 +11,7 @@ status says so.
 | C2 | [aderumier/windowsarcadeloader](https://github.com/aderumier/windowsarcadeloader): an issue with the patch (or a PR) | the RingEdge payload's hot patches go live before their original is stored: Initial D 8 (`WAL_RINGEDGE_ZERO_HEAP`) crashes at start now and then on Windows | `docs/RUNTIME_NOTES.md`, "warmup"; `patches/wal/0006` | draft, for the owner; **needs verification** (a build with the patch over many starts on Windows). Not in upstream as of 2026-11-21 (`master` at `9c927a0`, where `hotpatch` moved to `wal_payload_common::cg`: the patch needs adapting there) |
 | C3 | [aderumier/windowsarcadeloader](https://github.com/aderumier/windowsarcadeloader): an issue with the patch (or a PR) | Initial D 8 can't be closed with Alt+F4 on Windows: it only sets a flag on `WM_CLOSE`, and Alt+F4 never reaches its `WAL_WINDOW_POPUP` window; a `WAL_WINDOW_CLOSE` option ends the game on close requests | `docs/RUNTIME_NOTES.md`, "Initial D 8 ignoring Alt+F4"; `patches/wal/0007` | draft, for the owner. Verified on a Windows 11 PC with a CI build of the patch (Alt+F4 ended ID8, exit code 0, no leftovers). Not in upstream as of 2026-11-25 (`master` at `2bfe069`) |
 | C4 | [aderumier/windowsarcadeloader](https://github.com/aderumier/windowsarcadeloader): an issue with the patch (or a PR) | Initial D 8 crashes now and then on Windows, about 13 s in or on Start at the card cleaning screen: its texture class descriptor's global is cleared while a registered descriptor is in use; a `WAL_RINGEDGE_ADOPT_GLOBALS` option gives it back | `docs/RUNTIME_NOTES.md`, "a singleton read too early"; `patches/wal/0008` | draft, for the owner; **needs verification** (the second version on Windows; the first, a wait, was seen not to work) |
+| C5 | [aderumier/windowsarcadeloader](https://github.com/aderumier/windowsarcadeloader): an issue with the patch (or a PR) | the RingEdge card daemon saves the RFID chip after every write sub-command, so a game ended during Initial D's card write leaves a half-written card (counter 0 decremented, counter 1 not) that the game rejects; the chip is now saved only when its write is complete, and `WAL_WINDOW_CLOSE` waits for it | `docs/RUNTIME_NOTES.md`, "Initial D 8's card cut by Alt+F4"; `patches/wal/0009` | draft, for the owner; **needs verification** (a CI build on Windows, Alt+F4 on the distance screen, the card served at the next start). Depends on 0007 (`WAL_WINDOW_CLOSE`, C3) for the close hold |
 
 ## C1: windowsarcadeloader, `readonly_sections` and Windows' loader
 
@@ -146,3 +147,31 @@ Title: Initial D 8 crashes now and then on Windows (texture class descriptor's g
 >
 > (attach `patches/wal/0008-ringedge-class-globals.patch`, made against
 > `4f42c6d` on top of this repository's other patches)
+
+## C5: windowsarcadeloader, a card chip saved in the middle of its write
+
+Title: RingEdge card reader: Initial D's RFID card saved half-written when the game ends during its write
+
+> With the RingEdge payload's card daemon (`WAL_RINGEDGE_CARD_DAEMON`),
+> Initial D Arcade Stage 8 Infinity ended during its end-of-session card
+> write (Alt+F4 with `WAL_WINDOW_CLOSE` on the distance screen after a race,
+> on Windows) left `card.ic` with counter 0 at `FFE7` and counters 1 and 3
+> at `FFE8`. As `rfid.rs` notes, picodaemon decrements counter 0 before the
+> player data and counter 1 after, and the next start rejected the card and
+> offered a new one. The daemon saved the chip after every `D1` sub-command
+> that changed it, so the file held whatever part of the write had come in
+> when the process ended; the launcher's stop or a crash cut it the same way.
+>
+> The patch below makes `Chip::save` write only a complete chip: the run of
+> write sub-commands (`ED`, `8D`, `CD`, `6D`) is over (the next other
+> sub-command or reader command) and counter 0 equals counter 1. Until then
+> the file keeps the last complete card. It writes `<file>.tmp`, keeps the
+> old file as `<file>.bak` and renames over it. With `WAL_WINDOW_CLOSE`, the
+> daemon sets a named event while the chip has changes not in its file, and
+> `payload-common`'s new `window::hold_close` makes a close request wait for
+> them (the game keeps running, at most 30 s) before it ends the game.
+> Tests in `rfid.rs` cut the write after each of its steps.
+>
+> (attach `patches/wal/0009-ringedge-card-complete-writes.patch`, made
+> against `4f42c6d` on top of this repository's other patches; it needs
+> 0007's `WAL_WINDOW_CLOSE`)

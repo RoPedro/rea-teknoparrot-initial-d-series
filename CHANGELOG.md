@@ -14,6 +14,13 @@ All notable changes to this launcher. The format follows
   in use; `patches/wal/0008` adds windowsarcadeloader's
   `WAL_RINGEDGE_ADOPT_GLOBALS` (and `WAL_RINGEDGE_WAIT_GLOBALS`), on in the
   ID8 profile, which gives the global back the class in use.
+- Initial D 8: closing the game (Alt+F4, Stop, a crash) while it writes
+  the card, on the distance screen after a race, no longer leaves a
+  half-written card that the next start rejects ("create a new card").
+  `patches/wal/0009`: windowsarcadeloader's card reader writes `card.ic`
+  only with a whole write in it and keeps the card before as
+  `card.ic.bak` (also copied to the saves folder), and Alt+F4 waits for a
+  write in progress (at most 30 s) before it ends the game.
 
 ## 0.6.7 - 2026-11-26
 
