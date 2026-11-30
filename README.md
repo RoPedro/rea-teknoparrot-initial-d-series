@@ -299,6 +299,10 @@ is also noted in `launcher.log`, and the hub shows why.
   error lines from its log; Initial D 6, 7 and 8 need Visual C++ 2008 and
   the DirectX June 2010 runtime (`initiald-launcher --check id8` says
   which one is missing).
+- **Initial D 6, 7 or 8 offers a new card instead of yours**: the card's
+  last write was cut (the game was closed or crashed on the total distance
+  screen). `docs/CARD_FILES.md` shows how to check the card and repair it
+  by hand, or put back `card.ic.bak`.
 - **Something else**: the
   [bug report form](https://github.com/akitaonrails/rea-teknoparrot-initial-d-series/issues/new?template=bug-report.yml)
   asks for what we need.
