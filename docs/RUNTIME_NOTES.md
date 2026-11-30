@@ -523,6 +523,26 @@ distance-driven screen after a race. The next start offered a new card
   card's counter elsewhere and minds a card one write older (with the
   cut card it offered a new one anyway). ID6 / ID7 use the same reader
   code; not run.
+- Seen in the game (2026-11-29, Windows 11 PC, the CI build of
+  e48e1ae, reported by the owner): Alt+F4 on the distance screen didn't
+  end the game (the hold); the owner then pressed the launcher's Stop, and
+  the next start served the card with the progress from before that play:
+  no cut card, but that play's progress was not on it. As designed: the
+  Stop (winhost's `child.kill()` on the hub's quit request) doesn't wait for
+  the hold, and a cut write is dropped whole. The game writes the card
+  once per play, on that screen (one counter step per play: `FFE7` →
+  `FFE6` → `FFE5` over the day's plays; the check-in at card insert only
+  writes units `08`/`09`), so what a cut loses is that whole play, every
+  race in it, not one race. Not seen: the hold ending the game by itself
+  (the owner stopped it first), and how long the write takes. The logs of
+  that run were overwritten by the next start (`wal-ringedge.log` and
+  `session.log` keep only the last run).
+- A 20:34 card (0.6.6's WAL, without 0009: the owner ran the 0.6.6
+  package's `arcade-launcher.exe`) was cut the same way as the 17:23 one
+  (`FFE6 FFE7 FFF0 FFE6`: counter 3 already down, counter 1 not) and
+  repaired by hand (counter 1 to `FFE6`; backup in
+  `mods/spike/save-backup-20261129-203731`). So picodaemon decrements
+  counter 3 before counter 1.
 
 ## On the SDK's hub pieces (rea-launcher-sdk v0.10.0, 2026-11-17)
 
