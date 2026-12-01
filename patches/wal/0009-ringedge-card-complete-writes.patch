@@ -1,0 +1,543 @@
+diff --git a/crates/payload-common/src/close_request.rs b/crates/payload-common/src/close_request.rs
+index 2d50524..9918275 100644
+--- a/crates/payload-common/src/close_request.rs
++++ b/crates/payload-common/src/close_request.rs
+@@ -24,6 +24,26 @@ pub(crate) fn is_close_request(msg: u32, wparam: usize, lparam: isize) -> bool {
+     }
+ }
+ 
++/// The longest a close request waits for a held save ([`crate::window::hold_close`]): the
++/// RingEdge card's chip write takes one command per reader poll (about 120 ms for 8 bytes), and
++/// its whole player data, 240 units, would take about 30 s.
++pub(crate) const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
++
++/// Waits while `busy` returns true, checked every `step`, at most `limit`: whether it ended
++/// (else the limit passed) and how long it waited.
++pub(crate) fn wait_while(busy: impl Fn() -> bool, limit: std::time::Duration, step: std::time::Duration) -> (bool, std::time::Duration) {
++    let start = std::time::Instant::now();
++    loop {
++        if !busy() {
++            return (true, start.elapsed());
++        }
++        if start.elapsed() >= limit {
++            return (false, start.elapsed());
++        }
++        std::thread::sleep(step);
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -50,4 +70,29 @@ mod tests {
+         assert!(!is_close_request(WM_SYSCOMMAND, 0xF020, 0));
+         assert!(!is_close_request(WM_SYSCOMMAND, 0xF100, 0));
+     }
++
++    #[test]
++    fn a_held_close_waits_until_the_save_is_done_or_the_limit() {
++        use std::cell::Cell;
++        use std::time::Duration;
++        let ms = Duration::from_millis;
++        // nothing held: at once
++        assert!(wait_while(|| false, ms(500), ms(1)).0);
++        // busy for 3 checks, then done
++        let checks = Cell::new(0);
++        let (done, _) = wait_while(
++            || {
++                checks.set(checks.get() + 1);
++                checks.get() <= 3
++            },
++            ms(5000),
++            ms(1),
++        );
++        assert!(done);
++        assert_eq!(checks.get(), 4);
++        // never done: the limit
++        let (done, waited) = wait_while(|| true, ms(30), ms(5));
++        assert!(!done);
++        assert!(waited >= ms(30) && waited < ms(2000), "{waited:?}");
++    }
+ }
+diff --git a/crates/payload-common/src/window.rs b/crates/payload-common/src/window.rs
+index 87bcce3..ad32d8f 100644
+--- a/crates/payload-common/src/window.rs
++++ b/crates/payload-common/src/window.rs
+@@ -38,7 +38,9 @@
+ //! launcher does. Arcade games have no way to quit: Initial D 8's window procedure only sets a
+ //! flag on `WM_CLOSE` (its main loop never ends for it), and on its popup (`WAL_WINDOW_POPUP`,
+ //! no system menu) Alt+F4 never became a `WM_CLOSE` at all; on Windows the player then had to
+-//! end it in the Task Manager.
++//! end it in the Task Manager. A payload can hold that end back while it finishes a save
++//! ([`hold_close`], the RingEdge card's chip write): the game then keeps running until the
++//! save is done, at most [`crate::close_request::HOLD_LIMIT`], and ends.
+ //!
+ //! Always: Direct3D (DXVK's d3d9, also behind its d3d8, and wined3d) minimizes a fullscreen
+ //! window when it is deactivated. A game started while another fullscreen window keeps the
+@@ -84,6 +86,40 @@ static ORIG_SET_WINDOW_LONG: [AtomicUsize; 4] = [const { AtomicUsize::new(0) };
+ static CLOSE: AtomicBool = AtomicBool::new(false);
+ /// The window procedures [`close_proc`] is in front of: window, original, Unicode window.
+ static CLOSE_PROCS: std::sync::Mutex<Vec<(usize, usize, bool)>> = std::sync::Mutex::new(Vec::new());
++/// [`hold_close`]: what is saved, and whether it still is.
++static CLOSE_HOLD: std::sync::Mutex<Option<(&'static str, fn() -> bool)>> = std::sync::Mutex::new(None);
++/// A close request is ending the game.
++static ENDING: AtomicBool = AtomicBool::new(false);
++
++/// A close request (`WAL_WINDOW_CLOSE`) waits while `busy` returns true (`what`, a save the
++/// payload is finishing, for the log) before it ends the game, at most
++/// [`crate::close_request::HOLD_LIMIT`].
++pub fn hold_close(what: &'static str, busy: fn() -> bool) {
++    *CLOSE_HOLD.lock().unwrap() = Some((what, busy));
++}
++
++/// Ends the game for a close request: at once, or once the held save ([`hold_close`]) is done
++/// (on a thread of its own: the game keeps running meanwhile). Later requests are ignored.
++fn end_for_close() {
++    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
++    if ENDING.swap(true, Ordering::SeqCst) {
++        return;
++    }
++    let hold = *CLOSE_HOLD.lock().unwrap();
++    match hold {
++        Some((what, busy)) if busy() => {
++            log!("window: {what} is not finished: the game ends once it is");
++            std::thread::spawn(move || {
++                let (done, waited) = crate::close_request::wait_while(busy, crate::close_request::HOLD_LIMIT, std::time::Duration::from_millis(50));
++                log!("window: waited {} ms for {what}: {}; the game ends", waited.as_millis(), if done { "finished" } else { "still not finished" });
++                unsafe { TerminateProcess(GetCurrentProcess(), 0) };
++            });
++        }
++        _ => unsafe {
++            TerminateProcess(GetCurrentProcess(), 0);
++        },
++    }
++}
+ 
+ pub fn init() {
+     init_options();
+@@ -558,18 +594,21 @@ fn end_on_close(hwnd: HWND) {
+     }
+ }
+ 
+-/// A close request ([`crate::close_request::is_close_request`]) ends the game at once, as the
+-/// launcher's stop does (its saves are written by the launcher afterwards); every other message
+-/// goes to the window's own procedure.
++/// A close request ([`crate::close_request::is_close_request`]) ends the game, as the
++/// launcher's stop does (its saves are written by the launcher afterwards), at once or after a
++/// held save ([`end_for_close`]), and goes no further; every other message goes to the window's
++/// own procedure.
+ unsafe extern "system" fn close_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+     use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcA, CallWindowProcW, DefWindowProcW};
+     let Some((orig, unicode)) = CLOSE_PROCS.lock().unwrap().iter().find(|p| p.0 == hwnd as usize).map(|p| (p.1, p.2)) else {
+         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+     };
+     if crate::close_request::is_close_request(msg, wparam, lparam) {
+-        log!("window: close request (message {msg:#x}, {wparam:#x}) on {hwnd:?}: the game ends");
+-        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
++        if !ENDING.load(Ordering::SeqCst) {
++            log!("window: close request (message {msg:#x}, {wparam:#x}) on {hwnd:?}: the game ends");
++        }
++        end_for_close();
++        return 0;
+     }
+     unsafe {
+         let orig = Some(std::mem::transmute::<usize, unsafe extern "system" fn(HWND, u32, usize, isize) -> isize>(orig));
+diff --git a/crates/payload-ringedge/src/card.rs b/crates/payload-ringedge/src/card.rs
+index b77f597..00ac5ca 100644
+--- a/crates/payload-ringedge/src/card.rs
++++ b/crates/payload-ringedge/src/card.rs
+@@ -24,17 +24,27 @@
+ //! back when the card is ejected. It is inserted when the game waits for a card (a blank card
+ //! when the files do not exist yet: the game issues a new card on it; the BR: no card, the
+ //! game sells one from its dispenser).
++//!
++//! The chip's file is only written with a complete write in it ([`crate::rfid`]): once a run
++//! of `D1` writes has ended (at the next other command) and its counters match. While the chip
++//! has changes not in its file the daemon sets a named event, and in the game a close request
++//! (`WAL_WINDOW_CLOSE`) waits for them to be written before it ends the game
++//! ([`wal_payload_common::window::hold_close`]).
+ 
+ use std::os::windows::ffi::OsStrExt;
+ use std::path::PathBuf;
+ use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ 
+ use wal_payload_common::{log, serial};
+ use windows_sys::Win32::System::JobObjects::{
+     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+     JobObjectExtendedLimitInformation, SetInformationJobObject,
+ };
+-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
++use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
++use windows_sys::Win32::System::Threading::{
++    CREATE_NO_WINDOW, CreateEventW, CreateProcessW, OpenEventW, PROCESS_INFORMATION, ResetEvent, STARTUPINFOW, SetEvent, WaitForSingleObject,
++};
+ 
+ /// This process is the card daemon: the reader on every COM port it may open.
+ pub(crate) fn daemon() -> bool {
+@@ -49,10 +59,55 @@ pub(crate) fn daemon() -> bool {
+     for n in 1..=9 {
+         serial::install(&format!("COM{n}"), reply);
+     }
++    let name = pending_event_name();
++    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
++    PENDING_EVENT.store(event as usize, Ordering::Relaxed);
+     log!("card: reader emulated for {exe}, card {}", card_path().display());
+     true
+ }
+ 
++/// The daemon's event, set while the chip has changes not in its file yet.
++static PENDING_EVENT: AtomicUsize = AtomicUsize::new(0);
++static PENDING: AtomicBool = AtomicBool::new(false);
++
++/// The event's name, the same in the game and its daemon (both in the game's folder):
++/// `Local\wal-ringedge-card-<hash of that folder>`.
++fn pending_event_name() -> Vec<u16> {
++    let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_string_lossy().to_lowercase())).unwrap_or_default();
++    let hash = dir.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
++    format!("Local\\wal-ringedge-card-{hash:016x}").encode_utf16().chain([0]).collect()
++}
++
++/// In the daemon: whether the chip has changes not in its file (the event set or reset).
++fn publish_pending(pending: bool) {
++    let event = PENDING_EVENT.load(Ordering::Relaxed);
++    if event == 0 || PENDING.swap(pending, Ordering::Relaxed) == pending {
++        return;
++    }
++    unsafe {
++        if pending {
++            SetEvent(event as HANDLE);
++        } else {
++            ResetEvent(event as HANDLE);
++        }
++    }
++}
++
++/// In the game: the card daemon has a chip write not in its file yet.
++fn write_pending() -> bool {
++    const SYNCHRONIZE: u32 = 0x0010_0000;
++    let name = pending_event_name();
++    unsafe {
++        let event = OpenEventW(SYNCHRONIZE, 0, name.as_ptr());
++        if event.is_null() {
++            return false;
++        }
++        let set = WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
++        CloseHandle(event);
++        set
++    }
++}
++
+ /// In the game: starts the card daemon beside it.
+ pub(crate) fn start_daemon() {
+     let Ok(name) = std::env::var("WAL_RINGEDGE_CARD_DAEMON") else { return };
+@@ -77,6 +132,8 @@ pub(crate) fn start_daemon() {
+         AssignProcessToJobObject(job, pi.hProcess);
+     }
+     log!("card: {} started", name.trim());
++    // a close request (WAL_WINDOW_CLOSE) waits for the card's write to be in its file
++    wal_payload_common::window::hold_close("the card's write", write_pending);
+ }
+ 
+ fn card_path() -> PathBuf {
+@@ -191,6 +248,7 @@ fn reply(bytes: &[u8]) -> Vec<u8> {
+             }
+         }
+     }
++    publish_pending(reader.chip.as_ref().is_some_and(|c| c.changed));
+     out
+ }
+ 
+@@ -199,6 +257,13 @@ impl Reader {
+         if command != 0x20 {
+             log!("card: command {command:02X} {params:02X?}");
+         }
++        // another command than D1: a run of chip writes is over (saved when complete)
++        if command != 0xD1
++            && let Some(chip) = self.chip.as_mut()
++        {
++            chip.end_writes();
++            chip.save(&chip_path());
++        }
+         // the next command after an eject: the card is out
+         if self.command == 0x80 {
+             self.eject();
+diff --git a/crates/payload-ringedge/src/rfid.rs b/crates/payload-ringedge/src/rfid.rs
+index 795c3eb..0424af9 100644
+--- a/crates/payload-ringedge/src/rfid.rs
++++ b/crates/payload-ringedge/src/rfid.rs
+@@ -16,8 +16,16 @@
+ //! * `6D 00 <mask>`: decrements a counter (mask C0, 30, 0C, 03: counter 0-3); picodaemon
+ //!   decrements counter 0 before writing the player data, counter 1 after (a write cut
+ //!   in the middle: they differ).
++//!
++//! The chip's file holds its last complete write ([`Chip::save`]): written once a run of write
++//! sub-commands (`ED`, `8D`, `CD`, `6D`) has ended and counter 0 equals counter 1, through
++//! `<file>.tmp` that replaces the file in one step, the previous file kept as `<file>.bak`.
++//! The game and its daemon can be ended at any time: Initial D 8 closed (Alt+F4) on its
++//! distance screen, where it writes the card, left counter 0 decremented and counter 1 not in
++//! the file, and the next start offered a new card. Now the card stays the one before that
++//! write.
+ 
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ 
+ use wal_payload_common::log;
+ 
+@@ -29,10 +37,24 @@ pub(crate) struct Chip {
+     /// The write pointer (`ED`) and the next write's offset from it (`8D`).
+     pointer: usize,
+     offset: usize,
++    /// Changes not in the chip's file yet.
+     pub(crate) changed: bool,
++    /// A run of write sub-commands is going on (it ends at any other command).
++    writing: bool,
++    /// The held write was logged.
++    held: bool,
++}
++
++/// The write sub-commands: the write pointer, its offset, a write, a counter decrement.
++fn is_write(sub: u8) -> bool {
++    matches!(sub, 0xED | 0x8D | 0xCD | 0x6D)
+ }
+ 
+ impl Chip {
++    fn new(memory: Vec<u8>) -> Chip {
++        Chip { memory, pointer: 0, offset: 0, changed: false, writing: false, held: false }
++    }
++
+     /// A factory blank card with a new serial.
+     pub(crate) fn blank() -> Chip {
+         let mut memory = vec![0xFF; SIZE];
+@@ -47,13 +69,25 @@ impl Chip {
+         memory[0x40..0x48].copy_from_slice(b"InitialD");
+         memory[0x48..0x4A].copy_from_slice(&[0xAA, 0x55]);
+         // unchanged: saved once the game writes it (a card it never formats leaves no file)
+-        Chip { memory, pointer: 0, offset: 0, changed: false }
++        Chip::new(memory)
+     }
+ 
+     /// The card's chip from its file (a blank one when missing or invalid).
+     pub(crate) fn load(path: &Path) -> Chip {
+         match std::fs::read(path) {
+-            Ok(memory) if memory.len() == SIZE => Chip { memory, pointer: 0, offset: 0, changed: false },
++            Ok(memory) if memory.len() == SIZE => {
++                let chip = Chip::new(memory);
++                if !chip.counters_match() {
++                    log!(
++                        "card: {}: counter 0 {:04X}, counter 1 {:04X}: its last write was cut (the game offers a new card); {} may hold the card before it",
++                        path.display(),
++                        chip.counter(0),
++                        chip.counter(1),
++                        backup_path(path).display()
++                    );
++                }
++                chip
++            }
+             Ok(memory) => {
+                 log!("card: {} has a wrong size ({}): blank chip", path.display(), memory.len());
+                 Chip::blank()
+@@ -65,12 +99,47 @@ impl Chip {
+         }
+     }
+ 
++    /// Counter `n` (0-3, big-endian at 0x30).
++    pub(crate) fn counter(&self, n: usize) -> u16 {
++        u16::from_be_bytes([self.memory[0x30 + 2 * n], self.memory[0x31 + 2 * n]])
++    }
++
++    /// Counter 0 equals counter 1: no player data write half done.
++    fn counters_match(&self) -> bool {
++        self.counter(0) == self.counter(1)
++    }
++
++    /// The chip holds a complete write: no run of writes going on, counters 0 and 1 equal.
++    pub(crate) fn complete(&self) -> bool {
++        !self.writing && self.counters_match()
++    }
++
++    /// The run of writes is over (the reader got another command: its status, the card moves).
++    pub(crate) fn end_writes(&mut self) {
++        self.writing = false;
++    }
++
++    /// Writes the chip to its file when it changed and is [`complete`](Chip::complete); else the
++    /// file keeps the last complete card and `changed` stays set. Written to `<file>.tmp`, the
++    /// file copied to `<file>.bak`, then `.tmp` renamed over it: a process ended in the middle
++    /// leaves the file whole.
+     pub(crate) fn save(&mut self, path: &Path) {
+         if !self.changed {
+             return;
+         }
+-        match std::fs::write(path, &self.memory) {
+-            Ok(()) => self.changed = false,
++        if !self.complete() {
++            if !self.counters_match() && !self.held {
++                self.held = true;
++                log!("card: a write is going on (counter 0 {:04X}, counter 1 {:04X}): {} keeps the last complete card", self.counter(0), self.counter(1), path.display());
++            }
++            return;
++        }
++        match write_replacing(path, &self.memory) {
++            Ok(()) => {
++                self.changed = false;
++                self.held = false;
++                log!("card: {} written (counters {:04X} {:04X} {:04X} {:04X})", path.display(), self.counter(0), self.counter(1), self.counter(2), self.counter(3));
++            }
+             Err(e) => log!("card: {}: {e}", path.display()),
+         }
+     }
+@@ -83,6 +152,7 @@ impl Chip {
+     pub(crate) fn command(&mut self, params: &[u8]) -> Vec<u8> {
+         let word = |at: usize| u16::from_be_bytes([params.get(at).copied().unwrap_or(0), params.get(at + 1).copied().unwrap_or(0)]) as usize;
+         let sub = params.first().copied().unwrap_or(0);
++        self.writing = is_write(sub);
+         match sub {
+             0x4D => {
+                 let mut data = vec![OK, 0x00, 0x00, 0x00, 0x00];
+@@ -131,3 +201,144 @@ impl Chip {
+         }
+     }
+ }
++
++/// `<file>.bak`: the chip's file before its last write.
++pub(crate) fn backup_path(path: &Path) -> PathBuf {
++    let mut name = path.as_os_str().to_owned();
++    name.push(".bak");
++    name.into()
++}
++
++/// `bytes` into `path` in one step: `<file>.tmp` written, the file copied to `<file>.bak`, then
++/// `.tmp` renamed over it.
++fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
++    let mut tmp = path.as_os_str().to_owned();
++    tmp.push(".tmp");
++    let tmp = PathBuf::from(tmp);
++    std::fs::write(&tmp, bytes)?;
++    if path.exists()
++        && let Err(e) = std::fs::copy(path, backup_path(path))
++    {
++        log!("card: {}: {e}", backup_path(path).display());
++    }
++    std::fs::rename(&tmp, path)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A card as the daemon serves it from `path`, the way `card.rs` saves it after each `D1`.
++    fn send(chip: &mut Chip, path: &Path, params: &[u8]) {
++        assert_eq!(chip.command(params)[0], OK);
++        chip.save(path);
++    }
++
++    /// picodaemon's end-of-session write, cut after `steps` of its sub-commands (all of them:
++    /// `None`): auth, counter 0 down, the pointer, two units of player data, counter 1 and 3
++    /// down, the carrier off.
++    fn session_write(chip: &mut Chip, path: &Path, steps: Option<usize>) {
++        let script: [&[u8]; 9] = [
++            &[0x2D, 0xA4, 0xE8, 0x33, 0x4A, 0x20, 0x09, 0x0D, 0xA2],
++            &[0x6D, 0x00, 0xC0],
++            &[0xED],
++            &[0x8D, 0x00, 0x10],
++            &[0xCD, 1, 2, 3, 4, 5, 6, 7, 8],
++            &[0x8D, 0x00, 0x11],
++            &[0xCD, 9, 10, 11, 12, 13, 14, 15, 16],
++            &[0x6D, 0x00, 0x33],
++            &[0xF7],
++        ];
++        for params in script.iter().take(steps.unwrap_or(script.len())) {
++            send(chip, path, params);
++        }
++    }
++
++    fn card(dir: &Path) -> PathBuf {
++        let path = dir.join("card.ic");
++        let mut memory = Chip::blank().memory;
++        for n in [0, 1, 3] {
++            memory[0x30 + 2 * n..0x32 + 2 * n].copy_from_slice(&0xFFE8u16.to_be_bytes());
++        }
++        std::fs::write(&path, &memory).unwrap();
++        path
++    }
++
++    fn temp_dir(name: &str) -> PathBuf {
++        let dir = std::env::temp_dir().join(format!("wal-rfid-{name}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        dir
++    }
++
++    #[test]
++    fn a_write_cut_between_the_counters_keeps_the_last_complete_card() {
++        let dir = temp_dir("cut");
++        let path = card(&dir);
++        let before = std::fs::read(&path).unwrap();
++        // ended from counter 0 down to the last decrement before the run ended (2-7: counters
++        // differ, the owner's card on 2026-11-29; 8: they match, the run still going)
++        for cut in 2..=8 {
++            let mut chip = Chip::load(&path);
++            session_write(&mut chip, &path, Some(cut));
++            assert!(chip.changed, "cut after {cut}: the change is still pending");
++            assert_eq!(std::fs::read(&path).unwrap(), before, "cut after {cut}: the file is the card before the write");
++            assert!(!dir.join("card.ic.tmp").exists());
++            // the process ends here: nothing else is saved; the next start reads the old card
++            let next = Chip::load(&path);
++            assert_eq!((next.counter(0), next.counter(1), next.counter(3)), (0xFFE8, 0xFFE8, 0xFFE8));
++        }
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_whole_write_is_saved_once_its_run_ends_and_the_old_card_kept_as_bak() {
++        let dir = temp_dir("whole");
++        let path = card(&dir);
++        let before = std::fs::read(&path).unwrap();
++        let mut chip = Chip::load(&path);
++        // the last counter decrement: counters match, but the run of writes is not over yet
++        session_write(&mut chip, &path, Some(8));
++        assert_eq!(std::fs::read(&path).unwrap(), before);
++        // the carrier off (another sub-command) ends it
++        send(&mut chip, &path, &[0xF7]);
++        assert!(!chip.changed);
++        let saved = Chip::load(&path);
++        assert_eq!((saved.counter(0), saved.counter(1), saved.counter(2), saved.counter(3)), (0xFFE7, 0xFFE7, 0xFFF0, 0xFFE7));
++        assert_eq!(&saved.memory[0x80..0x90], &(1..=16).collect::<Vec<u8>>()[..]);
++        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), before);
++        assert!(!dir.join("card.ic.tmp").exists());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_write_without_counters_is_saved_at_the_next_other_command() {
++        // the check-in at the start of a game: units 8 and 9, no counter
++        let dir = temp_dir("checkin");
++        let path = card(&dir);
++        let before = std::fs::read(&path).unwrap();
++        let mut chip = Chip::load(&path);
++        for params in [&[0xED][..], &[0x8D, 0x00, 0x08], &[0xCD, 1, 0, 0, 6, 0, 0, 0, 0], &[0x8D, 0x00, 0x09], &[0xCD, 0, 0, 0, 0, 0, 0, 0, 0]] {
++            send(&mut chip, &path, params);
++            assert_eq!(std::fs::read(&path).unwrap(), before);
++        }
++        // a reader command that is not a D1 (the card ejected, a status) ends it too
++        chip.end_writes();
++        chip.save(&path);
++        assert_eq!(&std::fs::read(&path).unwrap()[0x40..0x48], &[1, 0, 0, 6, 0, 0, 0, 0]);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_new_card_is_saved_after_its_first_write() {
++        let dir = temp_dir("new");
++        let path = dir.join("card.ic");
++        let mut chip = Chip::blank();
++        chip.save(&path);
++        assert!(!path.exists(), "an unformatted blank card leaves no file");
++        session_write(&mut chip, &path, None);
++        assert!(path.exists());
++        assert!(!backup_path(&path).exists());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}

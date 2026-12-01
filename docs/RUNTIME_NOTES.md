@@ -314,8 +314,8 @@ end at `Create seqInitialize`.
   starts; seven starts without the hub (`arcade-launcher run`, no input
   pipe) all booted, RTSS running.
 - Not checked yet: a build with 0006 on Windows (it can only show over
-  many starts: the race was about one in two to one in ten), and the
-  failures in `seqInitWheel`.
+  many starts: the race was about one in two to one in ten). The failures
+  in `seqInitWheel`: another race, see "a singleton read too early" below.
 
 ### Initial D 8 ignoring Alt+F4 on Windows (2026-11-25)
 
@@ -363,6 +363,187 @@ Task Manager ended it.
 - Not checked yet: ID6 / ID7 (same RingEdge window code likely, not read;
   the option is only in ID8's profile).
 
+### Initial D 8 crashing about 13 s in on Windows: a singleton read too early (2026-11-26)
+
+(The first analysis below took the global for a manager not yet created;
+it is a class descriptor cleared under a live one, see the end of this
+section.)
+
+On the same Windows 11 PC with 0.6.7: ID8 failed to start several times in
+a row ("closed by itself … `0xc0000005`" at 0, 3, 13–14 s), then booted.
+These are the failures "in `seqInitWheel`" left open in "warmup" above; the
+Alt+F4 patch (0007) was not the cause.
+
+- The game writes a minidump per crash (`Y:\<date>.dmp`). Read with a small
+  minidump reader (exception stream, module list): 19 of 22, from 2026-11-20
+  (0.6.3) to 2026-11-26, are the same access violation reading `0x0` at
+  `exe+0x754856`; the other three (`exe+0x29243` once, and twice an address
+  outside the modules, those two during a race) are different crashes. RTSS was closed; ProtonVPN,
+  Tailscale, Discord and Steam were running, and none of them shows in the
+  crash.
+- `wal-ringedge.log` of the last failure: the crash 26 ms after the game's
+  second `mxgcatcher` / `mxkeychip` connection (13.7 s after the payload
+  loaded), before its first `isupdate` request. In a start that booted
+  (`.work/warmup/hub/start02`) the same connections came at 13.0 s and the
+  request 30 ms later. The crashing thread: a `msvcr90` thread started by
+  the game (`exe+0x71c4c0`), in `yabukita_vc90_x86.dll`, calling back into
+  the game.
+- The code (objdump): `exe+0x754790` is a constructor that the network
+  callback (a factory at `exe+0x7546d0`) runs; it ends by registering the
+  new object with a manager singleton read straight from its global
+  (`mov ecx, [0x1463830]` at `exe+0x754846`, then a call through its vtable:
+  the read of 0). The singleton is created on first use by its
+  `GetInstance` (`exe+0x754580`: `-1` stored while it builds, then the
+  object), called by the constructors of objects made on the main thread
+  (`exe+0x712840`, `0x7884a0`, `0x788d00`); the three stores of 0 are
+  destructors. When the network reply came before the main thread's first
+  `GetInstance`, the global was still 0.
+- Fix: `patches/wal/0008`, windowsarcadeloader's
+  `WAL_RINGEDGE_WAIT_GLOBALS` (in the ID8 profile: `0x754846`). The payload
+  checks the site is a `mov ecx, [global]` (`8B 0D`), replaces it with a call
+  (and a `nop`) to a thunk that waits until the global is neither 0 nor -1,
+  1 ms sleeps, at most 15 s, then loads it into ecx; eax, edx and the flags
+  are kept. Waiting, not creating it from the network thread:
+  `GetInstance` has no lock. Logged: `wait-globals: +0x754846 waits for
+  [0x1463830]` at start and, only when it waited, `waited N ms for
+  [0x1463830]: set (…)`. Tests (`wait_globals.rs`): the site and thunk
+  bytes (also read back with objdump as 32-bit code), the wait (0, then -1,
+  then set; its limit), run on x86-64 through a harness crate
+  (`.work/race-harness`: the payload crate has 32-bit inline asm and doesn't
+  build there; no i686 target on that PC).
+- Checked on that PC with that build (CI, 0.6.7 with 0001–0008): of four
+  starts, the two with the pad connected only after the game was up
+  booted; the two with it connected from the start crashed on the card
+  cleaning screen (`seqInitCard`), the same `exe+0x754856`. The payload's
+  log of the second: `wait-globals: waited 15001 ms for [0x1463830]: still
+  not set (0x0)`, its wait starting 0.2 s after a Start press (virtual stick
+  `0x1000`) on that screen, 46 s in. So the wait was the wrong fix: the
+  global never came back.
+- What the global is (corrected; the analysis above was wrong): the names
+  the code passes and its imports (`yabukita` `ClassObject::setClassName`,
+  `ObjectSystem::registerClass`, `SelfRegister`) show `[0x1463830]` holds
+  the class descriptor of `_sSerial::_sTexture`, not a manager, and the
+  crashing thread is a loader making textures, not network code.
+  `GetInstance` creates and registers the descriptor (also from the
+  class's `SelfRegister` at start, `exe+0xb1e8f8` / `exe+0x760017`).
+  The descriptor's vtable (`0x105a148`): slot 5 `exe+0x7546d0` and slot 4
+  `exe+0x754980` are its factories, both building a texture with
+  `exe+0x754790`; slot 10 `exe+0x754b70` its destructor, which sets the
+  global to 0 whichever descriptor it destroys. In the crash the factory
+  runs on a live descriptor (`0x05fecbd8`, read off the crash's raw stack
+  at the factory's `[ebp-0x24]`) while the global is 0: it was cleared
+  under a registered descriptor, likely by a second one built in a race on
+  the lock-free `GetInstance` and destroyed (not seen directly).
+- Fix, second version (`patches/wal/0008`, renamed
+  `0008-ringedge-class-globals.patch`): windowsarcadeloader's
+  `WAL_RINGEDGE_ADOPT_GLOBALS` (ID8 profile:
+  `0x7546d0=0x1063830,0x754980=0x1063830`, method and global relative to
+  the exe). Each factory's entry (`push ebp; mov ebp, esp; push -1`,
+  checked) jumps to a thunk that calls the payload with the global and
+  `this`, all registers and flags kept, runs those 5 bytes and jumps back;
+  a global at 0 becomes `this` (compare-and-swap), one set or at -1 is left
+  alone. Logged: `adopt-globals: +0x7546d0 gives [0x1463830] its object
+  when it is 0` at start and `[0x1463830] was 0 while … was in use: set to
+  it` when it repairs. `WAL_RINGEDGE_WAIT_GLOBALS` stays for the -1 only.
+  Tests (`adopt_globals.rs`, the same harness): the thunk and jump bytes,
+  the prologue check, the compare-and-swap.
+- Not checked yet: the second version on Windows, with the pad connected
+  from the start and Start pressed on the card cleaning screen (the
+  `adopt-globals: … set to it` line shows the repair); ID6 / ID7.
+
+### Initial D 8's card cut by Alt+F4 during its write (2026-11-29)
+
+On the Windows 11 PC with 0.6.7: the owner closed ID8 with Alt+F4 on the
+distance-driven screen after a race. The next start offered a new card
+(game log `seqUserEntry` → `seqCreateCard`) for the owner's card.
+
+- That screen is where the game writes the RFID card. The saved chip
+  (`sv/card.ic`, 17:23, kept in `mods/spike/save-backup-20261129-173842`):
+  counters at 0x30 `FFE7 FFE8 FFF0 FFE8`, counter 0 one lower than counters
+  1 and 3. picodaemon decrements counter 0 before writing the player data
+  and counter 1 after (the RingEdge payload's `rfid.rs`), so a cut write.
+  The owner's card was repaired by hand the same day (counters 1 and 3 to
+  `FFE7`; `mods/spike/card-repair/card.ic`), and a 96 s start afterwards
+  served it as a known card (check-in: `ED`, `8D 00 08`, `CD`, `8D 00 09`,
+  `CD`, `F7`, no counter change).
+- Cause: the payload's card daemon wrote `card.ic` after every `D1`
+  sub-command that changed the chip, so the file always held the chip as it
+  was that moment. `patches/wal/0007` ends the game with `TerminateProcess`
+  on Alt+F4, and the daemon (picodaemon with the payload) dies with it (a job
+  object): whatever part of the write had come in stayed in the file. The
+  launcher's Stop, or a crash, could cut it the same way.
+- Fix: `patches/wal/0009`, in windowsarcadeloader's RingEdge payload,
+  always on (no profile option):
+  - `rfid.rs`: `Chip::save` writes the file only when the chip is complete:
+    the run of write sub-commands (`ED`, `8D`, `CD`, `6D`) is over (the next
+    other `D1` sub-command or any other reader command, `card.rs`) and
+    counter 0 equals counter 1. Until then the file keeps the last complete
+    card (logged once: `card: a write is going on (counter 0 …, counter 1
+    …): … keeps the last complete card`). Each save writes `card.ic.tmp`,
+    copies the old file to `card.ic.bak` and renames `.tmp` over `card.ic`,
+    so a stop in the middle of a save leaves the file whole. A loaded card
+    whose counters differ is logged (`its last write was cut`).
+  - `card.rs` + `payload-common` `window.rs`: while the chip has changes not
+    in its file, the daemon sets a named event
+    (`Local\wal-ringedge-card-<hash of the game's folder>`). In the game,
+    `window::hold_close` makes a close request (`WAL_WINDOW_CLOSE`) wait for
+    it: the request is swallowed, the game keeps running, and a thread ends
+    it once the event is clear or after 30 s (`close_request::HOLD_LIMIT`:
+    one unit per reader poll, about 120 ms, and 240 units of player data
+    would take about 30 s). Logged: `window: the card's write is not
+    finished: the game ends once it is`, then `window: waited N ms for the
+    card's write: finished` (or `still not finished`). Later close requests
+    are ignored while it waits. With no pending write (most of the time)
+    Alt+F4 ends the game at once, as before.
+  - The launcher (`initiald-core` `saves.rs`) mirrors `card.ic.bak` into
+    `saves/id8/` with the rest of `sv/` (a player can put it back as
+    `card.ic`), and leaves a stray `card.ic.tmp` out.
+- Tests: `rfid.rs` (built through `.work/card-harness`, the payload crate
+  has 32-bit inline asm and this PC has no i686 target): picodaemon's
+  end-of-session write (auth, counter 0 down, two units of player data,
+  counters 1 and 3 down, carrier off) cut after each step from counter 0
+  down to the last decrement: the file stays the card before the write and
+  loads with matching counters; the whole write is saved once its run ends,
+  with the old card in `card.ic.bak`; the check-in write (no counters) is
+  saved at the next other command; a new blank card is only saved once
+  written. With the guard turned off, all four fail. `close_request.rs`:
+  the hold's wait (done at once, after 3 checks, the limit). The ID8 saves
+  rules (`card.ic.bak` kept, `card.ic.tmp` not). `payload-common` builds
+  and its tests pass on x86-64 Windows; the RingEdge payload type-checks
+  there (`cargo check`). 0001–0009 apply in order to the pinned commit.
+- Not checked yet: anything in the game. Needs a CI build (the 32-bit
+  payload) and, on the Windows PC (the owner told first), Alt+F4 on the
+  distance screen: `wal-ringedge.log` should show the hold and then
+  `card: sv\card.ic written (counters …)` with counters 0 and 1 equal,
+  and the next start should serve the card (no `seqCreateCard`). Also not
+  known: which sub-commands picodaemon sends between the counter
+  decrements (the log of the cut session was overwritten; a status `20`
+  or a read there ends the run early, which is harmless while counter 0
+  differs from counter 1); whether the game or its server box keeps the
+  card's counter elsewhere and minds a card one write older (with the
+  cut card it offered a new one anyway). ID6 / ID7 use the same reader
+  code; not run.
+- Seen in the game (2026-11-29, Windows 11 PC, the CI build of
+  e48e1ae, reported by the owner): Alt+F4 on the distance screen didn't
+  end the game (the hold); the owner then pressed the launcher's Stop, and
+  the next start served the card with the progress from before that play:
+  no cut card, but that play's progress was not on it. As designed: the
+  Stop (winhost's `child.kill()` on the hub's quit request) doesn't wait for
+  the hold, and a cut write is dropped whole. The game writes the card
+  once per play, on that screen (one counter step per play: `FFE7` →
+  `FFE6` → `FFE5` over the day's plays; the check-in at card insert only
+  writes units `08`/`09`), so what a cut loses is that whole play, every
+  race in it, not one race. Not seen: the hold ending the game by itself
+  (the owner stopped it first), and how long the write takes. The logs of
+  that run were overwritten by the next start (`wal-ringedge.log` and
+  `session.log` keep only the last run).
+- A 20:34 card (0.6.6's WAL, without 0009: the owner ran the 0.6.6
+  package's `arcade-launcher.exe`) was cut the same way as the 17:23 one
+  (`FFE6 FFE7 FFF0 FFE6`: counter 3 already down, counter 1 not) and
+  repaired by hand (counter 1 to `FFE6`; backup in
+  `mods/spike/save-backup-20261129-203731`). So picodaemon decrements
+  counter 3 before counter 1.
+
 ## On the SDK's hub pieces (rea-launcher-sdk v0.10.0, 2026-11-17)
 
 The launcher moved onto the SDK's shared hub code (window, command line,
@@ -404,7 +585,7 @@ run's private null sink `probe-null`; none on the desktop's server.
 | Stop (the window's Stop button, `--seconds`, SIGINT/SIGTERM to `initiald-launcher --play`: one stop flag) | ID6, ID1, ID5 above: everything the session started is gone, 0 leftovers. Linux, Flycast: only Flycast is asked first (gamescope's reaper used to kill it before it saved: the save now lands, `nvmem` written at the stop) |
 | The game itself closes (the player closes the game's window; here SIGTERM to Flycast, or to `id6_dump_.exe`) | ID1 after 77 s, ID6 after 103 s: Flycast saved (`nvmem`), windowsarcadeloader ended with its game, then gamescope 3.17 crashed on its own way out (`SIGSEGV`, also before this change; nothing of the game left); 0 leftovers, no "couldn't start" message (it ran longer than 20 s) |
 | Quit from the game's menu | none of these arcade games has one |
-| Alt+F4 on the game's window (Windows) | ID8 on 0.6.6: ignored (see "Initial D 8 ignoring Alt+F4"); with `patches/wal/0007` it ends the game: exit code 0, 0 leftovers, saves written (a quit within 20 s is still reported as a failed start) |
+| Alt+F4 on the game's window (Windows) | ID8 on 0.6.6: ignored (see "Initial D 8 ignoring Alt+F4"); with `patches/wal/0007` it ends the game: exit code 0, 0 leftovers, saves written (a quit within 20 s is still reported as a failed start). On the distance screen it cut the card's write (see "Initial D 8's card cut by Alt+F4"); with `patches/wal/0009` it waits for the write first (not run yet) |
 | The launcher's window closed (or Alt+F4) while a game runs | the window stops the game first and closes once it has ended (headless window test `closing_the_window_stops_the_game_first`) |
 | The launcher killed (`kill -9` while the game runs) | ID1, ID5, ID6 (feat/hub 860e4da): every process of the session (5, 7 and 20 of them: gamescope, bwrap, Flycast / lindbergh-loader / windowsarcadeloader, Wine and its services) gone within 12 s |
 

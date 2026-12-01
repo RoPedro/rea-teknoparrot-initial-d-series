@@ -59,8 +59,10 @@ pub fn include(game: &Game, rel: &str) -> bool {
         Route::Wal {
             system: "ringedge", ..
         } => {
-            // Everything in `sv/`: RFID card (`card.ic`/`card.bin`), `SRAM.bin`, `E2PROM.bin`, `AppUser/*`.
-            !lower.is_empty()
+            // Everything in `sv/`: RFID card (`card.ic`/`card.bin`, and `card.ic.bak`, the card
+            // before its last write), `SRAM.bin`, `E2PROM.bin`, `AppUser/*`; not the payload's
+            // half-saved `card.ic.tmp` (patches/wal/0009: a stop in the middle of a save).
+            !lower.is_empty() && !lower.ends_with(".tmp")
         }
         Route::Wal {
             system: "seganu", ..
@@ -144,6 +146,8 @@ mod tests {
         assert!(include(id8, "SRAM.bin"));
         assert!(include(id8, "E2PROM.bin"));
         assert!(include(id8, "AppUser/profile.dat"));
+        assert!(include(id8, "card.ic.bak"));
+        assert!(!include(id8, "card.ic.tmp"));
 
         let zero = game(GameId::Zero);
         assert!(include(zero, "idz2/1.json"));
