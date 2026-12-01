@@ -1,0 +1,10 @@
+[package]
+name = "music-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+symphonia = { version = "0.5", default-features = false, features = ["flac"] }
