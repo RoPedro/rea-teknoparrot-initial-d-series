@@ -6,6 +6,8 @@ All notable changes to this launcher. The format follows
 
 ## Unreleased
 
+## 0.6.8 - 2026-12-01
+
 ### Fixed
 
 - Windows: Initial D 8 no longer crashes now and then about 13 s in or
