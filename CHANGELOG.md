@@ -6,6 +6,34 @@ All notable changes to this launcher. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- Windows: Initial D THE ARCADE Season 5 and Arcade Stage Zero Ver. 2 no
+  longer miss `HKLM\SYSTEM\SEGA\SystemProperty` registry reads made from
+  dynamically loaded `IndRun.dll` or multi-step `HKLM` -> `SYSTEM` -> `SEGA`
+  key opens when run without Administrator privileges (#8, #13, #21).
+  `patches/wal/0010` hooks `IndRun.dll`'s import table on load, tracks parent
+  handles across multi-step `RegOpenKey*` / `RegCreateKeyEx*` / `RegCloseKey`
+  calls, and covers `kernel32.dll` and `api-ms-win-core-registry-l1-1-1.dll` /
+  `l2-1-0.dll`.
+- Windows: windowsarcadeloader's local TCP and UDP services (`allnet`,
+  `aimedb`, `billing`, `gs`, `idac`, `idz`) no longer abort when Hyper-V or
+  WinNAT reserves a port inside the chosen block (`os error 10049` on ports
+  such as `33780`, #13, #21). `patches/wal/0010` binds synchronously before
+  spawning each service thread and falls back to an OS-assigned loopback port,
+  and the launcher checks both TCP and UDP availability across the full block
+  including Zero's `+111`/`+112` echo ports.
+- Windows: Arcade Stage Zero Ver. 2's UDP broadcast redirection maps subnet
+  and global broadcasts to `127.0.0.1` on native Windows (where winsock drops
+  sends to `127.255.255.255`) while keeping `127.255.255.255` under Wine, and
+  read-only attributes inherited from game dump folders are cleared on copied
+  runtime and run-folder files (#21).
+- `runtimes/<game>/session.log` now appends fresh lines from
+  windowsarcadeloader's `wal-<system>.log` (including `run/alls/<profile>/`
+  for Zero Ver. 2) and `amdaemon.log` at the end of each run (#21).
+- Documented in `README.md` that the hub's **Zero** tile targets **Arcade
+  Stage Zero Ver. 2 (2.30.00)** (`InitialD0_DX11_Nu.exe` `baf84728…`, #20).
+
 ## 0.6.8 - 2026-12-01
 
 ### Fixed

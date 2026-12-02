@@ -49,6 +49,7 @@ pub struct Prepared {
     /// bound writable after the libraries (a library may hold it).
     pub writable: Vec<PathBuf>,
     pub runtime: PathBuf,
+    pub wal_root: PathBuf,
     /// Per-game card and progress saves folder (`<data>/saves/<slug>`).
     pub saves_dir: PathBuf,
     /// [`Game::first_start_marker`] in the runtime, when the game has one.
@@ -349,6 +350,143 @@ fn install_elevated(
 
 /// windowsarcadeloader's own port.
 const DEFAULT_WAL_PORT: u16 = 33700;
+/// ALLS and Sega Nu service offsets above `WAL_PORT` (ALL.Net +102 through
+/// Zero's five UDP echo ports +108..=+112).
+const WAL_SERVICE_OFFSETS: std::ops::RangeInclusive<u16> = 102..=112;
+
+fn free_wal_port(from: u16) -> u16 {
+    free_wal_port_with(
+        from,
+        |p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok(),
+        |p| std::net::UdpSocket::bind(("127.0.0.1", p)).is_ok(),
+    )
+}
+
+fn free_wal_port_with(
+    from: u16,
+    tcp_free: impl Fn(u16) -> bool,
+    udp_free: impl Fn(u16) -> bool,
+) -> u16 {
+    let both = |p: u16| tcp_free(p) && udp_free(p);
+    wal::free_port_block_with(from, |p| {
+        if !both(p) {
+            return false;
+        }
+        // When `free_port_block_with` probes the base port (`p == from + 200*k`),
+        // also check +111 and +112 (Zero's 4th and 5th UDP echo sockets).
+        if p >= from && (p - from).is_multiple_of(200) {
+            WAL_SERVICE_OFFSETS
+                .clone()
+                .all(|o| p.checked_add(o).is_some_and(both))
+        } else {
+            true
+        }
+    })
+}
+
+/// Appends fresh payload (`wal-<system>.log`) and `amdaemon.log` tails from a
+/// `Route::Wal` run into `session.log` so bug reports carry daemon and payload
+/// errors automatically (#21).
+fn append_wal_logs(
+    out: &mut dyn std::io::Write,
+    route: Route,
+    wal_root: &Path,
+    runtime: &Path,
+    since: std::time::SystemTime,
+) {
+    let Route::Wal { system, profile } = route else {
+        return;
+    };
+    let floor = since
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let run_dir = wal_root.join("run").join(system).join(profile);
+    let mut candidates = vec![
+        (
+            format!("wal-{system}.log"),
+            run_dir.join(format!("wal-{system}.log")),
+        ),
+        (
+            "amdaemon.log".to_string(),
+            runtime.join("AppData/amdaemon.log"),
+        ),
+        ("amdaemon.log".to_string(), run_dir.join("amdaemon.log")),
+    ];
+    // Zero Ver. 2's profile sits under `systemprofiles/seganu/` yet sets
+    // `system: alls`, so windowsarcadeloader writes `run/alls/<profile>/wal-alls.log`.
+    if system != "alls" {
+        let alls_dir = wal_root.join("run/alls").join(profile);
+        candidates.push(("wal-alls.log".to_string(), alls_dir.join("wal-alls.log")));
+        candidates.push(("amdaemon.log".to_string(), alls_dir.join("amdaemon.log")));
+    }
+    let mut seen = Vec::new();
+    for (label, path) in candidates {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.modified().is_ok_and(|m| m < floor) {
+            continue;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.contains(&canon) {
+            continue;
+        }
+        seen.push(canon);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let start = lines.len().saturating_sub(80);
+        let _ = writeln!(out, "# --- {label} ---");
+        for line in &lines[start..] {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+}
+
+/// True for a symbolic link or (on Windows) an NTFS directory junction / reparse point.
+fn is_link(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        m.file_type().is_symlink() || m.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        m.file_type().is_symlink()
+    }
+}
+
+/// Clears read-only attributes on regular files copied into `root` without
+/// ever following symlinks or junctions into the player's dump folder (#21).
+fn clear_readonly_tree(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_link(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            clear_readonly_tree(&path);
+        } else if meta.is_file() {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&path, perms);
+            }
+        }
+    }
+}
 
 /// Whether `game` needs lindbergh-loader built first (its first start on
 /// this computer).
@@ -490,11 +628,15 @@ pub fn prepare(
     let saves_dir = paths.saves(game.slug);
     saves::sync_before(game, &rt, &saves_dir, Host::current())
         .with_context(|| format!("syncing saves from {}", saves_dir.display()))?;
+    if Host::current() == Host::Windows {
+        clear_readonly_tree(&rt);
+    }
+    let wal_root = paths.wal_root();
     let places = Places {
         runtime: rt.clone(),
-        wal_root: paths.wal_root(),
+        wal_root: wal_root.clone(),
         naomi2_bios: config.paths[0].clone(),
-        wal_port: wal::free_port_block(DEFAULT_WAL_PORT),
+        wal_port: free_wal_port(DEFAULT_WAL_PORT),
     };
     let nic =
         session::default_interface(&fs::read_to_string("/proc/net/route").unwrap_or_default());
@@ -536,6 +678,7 @@ pub fn prepare(
         libraries: config.libraries.clone(),
         writable: vec![paths.data.clone()],
         runtime: rt,
+        wal_root,
         saves_dir,
         first_start,
     })
@@ -584,6 +727,7 @@ const MARKER_SETTLE: Duration = Duration::from_secs(10);
 /// [`Game::first_start_marker`]) is started again, once, as soon as that
 /// start has written its marker.
 pub fn run(p: &Prepared, feed: &Feed, stop: &AtomicBool) -> Result<Outcome> {
+    let started = std::time::SystemTime::now();
     let log: supervise::Log = Arc::new(Mutex::new(fs::File::create(log_path(&p.runtime))?));
     let marker = p.first_start.clone().filter(|m| !m.exists());
     let first_start = marker.is_some();
@@ -594,6 +738,13 @@ pub fn run(p: &Prepared, feed: &Feed, stop: &AtomicBool) -> Result<Outcome> {
         writeln!(log.lock().unwrap(), "# starting again")?;
         run_once(p, feed, stop, &log, None)
     });
+    append_wal_logs(
+        &mut *log.lock().unwrap(),
+        p.route,
+        &p.wal_root,
+        &p.runtime,
+        started,
+    );
     match saves::sync_after(&p.game, &p.runtime, &p.saves_dir, Host::current()) {
         Ok(written) if !written.is_empty() => {
             let _ = writeln!(
@@ -941,6 +1092,95 @@ mod host_tests {
         .unwrap();
         assert!(ran.is_none());
         assert!(!paths.runtime(g.slug).exists());
+    }
+
+    #[test]
+    fn free_wal_port_checks_tcp_and_udp_through_zero_echo_ports() {
+        // Issue #13 / #21: Hyper-V / WinNAT UDP excluded ranges on +105 or +112
+        // must move the block past 33700.
+        assert_eq!(
+            free_wal_port_with(33700, |_| true, |p| p != 33700 + 105),
+            33900
+        );
+        assert_eq!(
+            free_wal_port_with(33700, |p| p != 33700 + 112, |_| true),
+            33900
+        );
+        assert_eq!(free_wal_port_with(33700, |_| true, |_| true), 33700);
+    }
+
+    #[test]
+    fn append_wal_logs_copies_fresh_payload_and_daemon_logs_into_session_log() {
+        let t = tempfile::tempdir().unwrap();
+        let started = std::time::SystemTime::now() - Duration::from_secs(2);
+        let wal_dir = t
+            .path()
+            .join("wal/run/alls/initial-d-arcade-stage-zero-ver-2");
+        let rt = t.path().join("runtimes/zero");
+        fs::create_dir_all(&wal_dir).unwrap();
+        fs::create_dir_all(rt.join("AppData")).unwrap();
+        fs::write(
+            wal_dir.join("wal-alls.log"),
+            "idz: userdb on 127.0.0.1:33807\nudp: sendto 192.168.149.255 port 40257: loopback\n",
+        )
+        .unwrap();
+        fs::write(rt.join("AppData/amdaemon.log"), "Exception check\n").unwrap();
+        let mut out = Vec::new();
+        append_wal_logs(
+            &mut out,
+            Route::Wal {
+                system: "seganu",
+                profile: "initial-d-arcade-stage-zero-ver-2",
+            },
+            &t.path().join("wal"),
+            &rt,
+            started,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("# --- wal-alls.log ---"), "{text}");
+        assert!(text.contains("idz: userdb on 127.0.0.1:33807"), "{text}");
+        assert!(text.contains("# --- amdaemon.log ---"), "{text}");
+        assert!(text.contains("Exception check"), "{text}");
+    }
+
+    #[test]
+    fn clear_readonly_tree_makes_copied_runtime_files_writable() {
+        let t = tempfile::tempdir().unwrap();
+        let dump_dir = t.path().join("dump/data");
+        let dump_file = dump_dir.join("asset.bin");
+        fs::create_dir_all(&dump_dir).unwrap();
+        fs::write(&dump_file, b"rom").unwrap();
+        let mut dp = fs::metadata(&dump_file).unwrap().permissions();
+        dp.set_readonly(true);
+        fs::set_permissions(&dump_file, dp).unwrap();
+
+        let rt = t.path().join("rt");
+        let f = rt.join("package/playaccount.dat");
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f, b"init").unwrap();
+        let mut perms = fs::metadata(&f).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&f, perms).unwrap();
+        linkfarm::apply(
+            &rt,
+            &[Op::Link {
+                target: dump_dir.clone(),
+                at: rt.join("data"),
+            }],
+            Occupied::Refuse,
+        )
+        .unwrap();
+
+        clear_readonly_tree(&rt);
+        assert!(!fs::metadata(&f).unwrap().permissions().readonly());
+        fs::File::options().write(true).open(&f).unwrap();
+        // Never touches read-only files inside linked/junctioned dump folders.
+        assert!(fs::metadata(&dump_file).unwrap().permissions().readonly());
+        // Restore writability before tempdir drop on Windows.
+        let mut dp = fs::metadata(&dump_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        dp.set_readonly(false);
+        fs::set_permissions(&dump_file, dp).unwrap();
     }
 }
 

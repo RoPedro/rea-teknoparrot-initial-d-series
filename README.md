@@ -173,7 +173,10 @@ cabinet drive letters of Zero and Season 5 had to be stood in for (Wine
 does not apply `DefineDosDevice` to its files). Only the exact builds
 listed in the hub are started (each is identified by the SHA-256 of its
 main file, or the SHA-1 of the GD-ROM); another build shows its digest so
-you can report it.
+you can report it. The hub's **Zero** tile is **Arcade Stage Zero Ver. 2
+(2.30.00)** (`InitialD0_DX11_Nu.exe` `baf84728…`), whose `amdaemon.exe`
+patches target 2.30.00 offsets (#20); Zero Ver. 1 and earlier Ver. 2
+revisions have different digests.
 
 ## Download and install
 
@@ -280,9 +283,10 @@ Back up `saves/` to keep every card, Aime profile and cabinet backup file across
 
 The launcher mirrors `saves/<game>/` before each start and after each exit (a backup you restore into `saves/<game>/` always wins, even with an older timestamp; existing runtime saves migrate into `saves/<game>/` on the next launch).
 
-Each run writes `runtimes/<game>/session.log`; windowsarcadeloader's own
-log is in its run folder (`wal-<system>.log`). A game that couldn't start
-is also noted in `launcher.log`, and the hub shows why.
+Each run writes `runtimes/<game>/session.log` (including the latest lines
+from windowsarcadeloader's `wal-<system>.log` and `amdaemon.log` written
+during that run). A game that couldn't start is also noted in
+`launcher.log`, and the hub shows why.
 
 ## Troubleshooting
 

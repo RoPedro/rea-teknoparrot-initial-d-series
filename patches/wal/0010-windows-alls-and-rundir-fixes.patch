@@ -1,0 +1,1129 @@
+diff --git a/crates/launcher/src/rundir.rs b/crates/launcher/src/rundir.rs
+index 8a408ab..76e09d8 100644
+--- a/crates/launcher/src/rundir.rs
++++ b/crates/launcher/src/rundir.rs
+@@ -150,10 +150,26 @@ fn mirrored(_src: &Path, _dst: &Path) -> std::io::Result<bool> {
+     Ok(false)
+ }
+ 
++/// Clears the read-only attribute on a copied file (never following symlinks).
++pub fn clear_readonly(path: &Path) {
++    if let Ok(m) = fs::symlink_metadata(path)
++        && !m.file_type().is_symlink()
++    {
++        let mut perms = m.permissions();
++        if perms.readonly() {
++            #[allow(clippy::permissions_set_readonly_false)]
++            perms.set_readonly(false);
++            let _ = fs::set_permissions(path, perms);
++        }
++    }
++}
++
+ /// A copy of `src` with its modification time (what [`mirrored`] compares).
+ #[cfg(windows)]
+ fn copy_mirror(src: &Path, dst: &Path) -> std::io::Result<()> {
++    clear_readonly(dst);
+     fs::copy(src, dst)?;
++    clear_readonly(dst);
+     let modified = fs::metadata(src)?.modified()?;
+     fs::File::options().write(true).open(dst)?.set_modified(modified)
+ }
+@@ -356,6 +372,21 @@ mod tests {
+         fs::remove_dir_all(&g).unwrap();
+     }
+ 
++    #[test]
++    fn clear_readonly_makes_readonly_copy_writable() {
++        let g = tmp("readonly");
++        let f = g.join("playaccount.dat");
++        fs::write(&f, b"v1").unwrap();
++        let mut p = fs::metadata(&f).unwrap().permissions();
++        p.set_readonly(true);
++        fs::set_permissions(&f, p).unwrap();
++        assert!(fs::metadata(&f).unwrap().permissions().readonly());
++        clear_readonly(&f);
++        assert!(!fs::metadata(&f).unwrap().permissions().readonly());
++        fs::File::options().write(true).open(&f).unwrap();
++        fs::remove_dir_all(&g).unwrap();
++    }
++
+     /// A PE32 image laid out as Initial D 8's dump: its import thunks at the start of `.rdata`
+     /// (0x1000, two arrays), the import descriptors in a section of their own (`.mackt`,
+     /// 0x2000), the IAT data directory `iat` (empty in the dump). File offsets = RVAs.
+diff --git a/crates/payload-alls/Cargo.toml b/crates/payload-alls/Cargo.toml
+index e523960..c75251d 100644
+--- a/crates/payload-alls/Cargo.toml
++++ b/crates/payload-alls/Cargo.toml
+@@ -20,6 +20,7 @@ windows-sys = { version = "0.61", features = [
+     "Win32_Foundation",
+     "Win32_Globalization",
+     "Win32_Graphics_Gdi",
++    "Win32_Networking_WinSock",
+     "Win32_System_LibraryLoader",
+     "Win32_System_Registry",
+     "Win32_System_SystemInformation",
+diff --git a/crates/payload-alls/src/aimedb.rs b/crates/payload-alls/src/aimedb.rs
+index 9378e37..e1ec248 100644
+--- a/crates/payload-alls/src/aimedb.rs
++++ b/crates/payload-alls/src/aimedb.rs
+@@ -16,6 +16,7 @@
+ 
+ use std::io::{Read, Write};
+ use std::net::{TcpListener, TcpStream};
++use std::sync::atomic::{AtomicU16, Ordering};
+ 
+ use aes::Aes128;
+ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+@@ -24,10 +25,19 @@ use wal_payload_common::log;
+ const KEY: &[u8; 16] = b"Copyright(C)SEGA";
+ const HEADER: usize = 0x20;
+ 
+-pub(crate) fn port() -> u16 {
++static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
++
++fn preferred_port() -> u16 {
+     std::env::var("WAL_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(wal_protocol::DEFAULT_PORT) + 103
+ }
+ 
++pub(crate) fn port() -> u16 {
++    match BOUND_PORT.load(Ordering::Relaxed) {
++        0 => preferred_port(),
++        p => p,
++    }
++}
++
+ fn crypt(data: &mut [u8], encrypt: bool) {
+     let cipher = Aes128::new(GenericArray::from_slice(KEY));
+     for block in data.chunks_exact_mut(16) {
+@@ -149,18 +159,20 @@ fn client(mut stream: TcpStream) {
+     }
+ }
+ 
+-fn serve() {
+-    match TcpListener::bind(("127.0.0.1", port())) {
+-        Ok(listener) => {
+-            log!("aimedb: server on 127.0.0.1:{}", port());
+-            for stream in listener.incoming().flatten() {
+-                std::thread::spawn(move || client(stream));
+-            }
+-        }
+-        Err(e) => log!("aimedb: 127.0.0.1:{}: {e}", port()),
++fn serve(listener: TcpListener) {
++    for stream in listener.incoming().flatten() {
++        std::thread::spawn(move || client(stream));
+     }
+ }
+ 
+ pub(crate) fn init() {
+-    std::thread::spawn(serve);
++    let preferred = preferred_port();
++    match crate::allnet::bind_tcp_loopback(preferred) {
++        Ok((listener, bound)) => {
++            BOUND_PORT.store(bound, Ordering::Relaxed);
++            log!("aimedb: server on 127.0.0.1:{bound}");
++            std::thread::spawn(move || serve(listener));
++        }
++        Err(e) => log!("aimedb: 127.0.0.1:{preferred}: {e}"),
++    }
+ }
+diff --git a/crates/payload-alls/src/allnet.rs b/crates/payload-alls/src/allnet.rs
+index 776ece7..0bc6b7a 100644
+--- a/crates/payload-alls/src/allnet.rs
++++ b/crates/payload-alls/src/allnet.rs
+@@ -18,14 +18,34 @@
+ 
+ use std::io::{Read, Write};
+ use std::net::{TcpListener, TcpStream};
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+ 
+ use wal_payload_common::{iat, log};
+ 
+-fn port() -> u16 {
++static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
++
++fn preferred_port() -> u16 {
+     std::env::var("WAL_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(wal_protocol::DEFAULT_PORT) + 102
+ }
+ 
++fn port() -> u16 {
++    match BOUND_PORT.load(Ordering::Relaxed) {
++        0 => preferred_port(),
++        p => p,
++    }
++}
++
++pub(crate) fn bind_tcp_loopback(preferred: u16) -> std::io::Result<(TcpListener, u16)> {
++    match TcpListener::bind(("127.0.0.1", preferred)) {
++        Ok(l) => Ok((l, preferred)),
++        Err(_) => {
++            let l = TcpListener::bind(("127.0.0.1", 0))?;
++            let p = l.local_addr()?.port();
++            Ok((l, p))
++        }
++    }
++}
++
+ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+ 
+ pub(crate) fn base64_encode(data: &[u8]) -> String {
+@@ -202,17 +222,11 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
+     stream.write_all(&response)
+ }
+ 
+-fn serve() {
+-    match TcpListener::bind(("127.0.0.1", port())) {
+-        Ok(listener) => {
+-            log!("allnet: server on 127.0.0.1:{}", port());
+-            for mut stream in listener.incoming().flatten() {
+-                std::thread::spawn(move || {
+-                    let _ = handle(&mut stream);
+-                });
+-            }
+-        }
+-        Err(e) => log!("allnet: port {}: {e}", port()),
++fn serve(listener: TcpListener) {
++    for mut stream in listener.incoming().flatten() {
++        std::thread::spawn(move || {
++            let _ = handle(&mut stream);
++        });
+     }
+ }
+ 
+@@ -380,5 +394,13 @@ pub(crate) fn init() {
+         Some(orig) => CONNECT.store(orig, Ordering::Relaxed),
+         None => log!("allnet: WinHttpConnect not imported"),
+     }
+-    std::thread::spawn(serve);
++    let preferred = preferred_port();
++    match bind_tcp_loopback(preferred) {
++        Ok((listener, bound)) => {
++            BOUND_PORT.store(bound, Ordering::Relaxed);
++            log!("allnet: server on 127.0.0.1:{bound}");
++            std::thread::spawn(move || serve(listener));
++        }
++        Err(e) => log!("allnet: port {preferred}: {e}"),
++    }
+ }
+diff --git a/crates/payload-alls/src/billing.rs b/crates/payload-alls/src/billing.rs
+index f64cf4f..a580539 100644
+--- a/crates/payload-alls/src/billing.rs
++++ b/crates/payload-alls/src/billing.rs
+@@ -18,15 +18,25 @@
+ 
+ use std::io::{Read, Write};
+ use std::net::{TcpListener, TcpStream};
++use std::sync::atomic::{AtomicU16, Ordering};
+ 
+ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+ use sha2::{Digest, Sha256};
+ use wal_payload_common::log;
+ 
+-pub(crate) fn port() -> u16 {
++static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
++
++fn preferred_port() -> u16 {
+     std::env::var("WAL_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(wal_protocol::DEFAULT_PORT) + 105
+ }
+ 
++pub(crate) fn port() -> u16 {
++    match BOUND_PORT.load(Ordering::Relaxed) {
++        0 => preferred_port(),
++        p => p,
++    }
++}
++
+ // ── RSA: Montgomery multiplication, 32-bit limbs from the lowest ──────────────────────────
+ 
+ fn limbs(bytes: &[u8], n: usize) -> Vec<u32> {
+@@ -542,25 +552,27 @@ fn client(tcp: TcpStream) -> Result<(), String> {
+     tls.send(21, &[1, 0])
+ }
+ 
+-fn serve() {
+-    match TcpListener::bind(("127.0.0.1", port())) {
+-        Ok(listener) => {
+-            log!("billing: server on 127.0.0.1:{}", port());
+-            for tcp in listener.incoming().flatten() {
+-                log!("billing: connection");
+-                std::thread::spawn(move || {
+-                    if let Err(e) = client(tcp) {
+-                        log!("billing: {e}");
+-                    }
+-                });
++fn serve(listener: TcpListener) {
++    for tcp in listener.incoming().flatten() {
++        log!("billing: connection");
++        std::thread::spawn(move || {
++            if let Err(e) = client(tcp) {
++                log!("billing: {e}");
+             }
+-        }
+-        Err(e) => log!("billing: port {}: {e}", port()),
++        });
+     }
+ }
+ 
+ pub(crate) fn init() {
+-    std::thread::spawn(serve);
++    let preferred = preferred_port();
++    match crate::allnet::bind_tcp_loopback(preferred) {
++        Ok((listener, bound)) => {
++            BOUND_PORT.store(bound, Ordering::Relaxed);
++            log!("billing: server on 127.0.0.1:{bound}");
++            std::thread::spawn(move || serve(listener));
++        }
++        Err(e) => log!("billing: port {preferred}: {e}"),
++    }
+ }
+ 
+ // segatools' `pki/server.pem` (DER) and the RSA keys' modulus and private exponent (big
+diff --git a/crates/payload-alls/src/gs.rs b/crates/payload-alls/src/gs.rs
+index e25cde4..ed8eed5 100644
+--- a/crates/payload-alls/src/gs.rs
++++ b/crates/payload-alls/src/gs.rs
+@@ -14,14 +14,30 @@
+ 
+ use std::io::{BufRead, BufReader, Read, Write};
+ use std::net::{TcpListener, TcpStream};
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+ 
+ use wal_payload_common::{abaas_gs, iat, log};
+ 
+-pub(crate) fn port() -> u16 {
++static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
++
++fn preferred_port() -> u16 {
+     std::env::var("WAL_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(wal_protocol::DEFAULT_PORT) + 104
+ }
+ 
++pub(crate) fn port() -> u16 {
++    match BOUND_PORT.load(Ordering::Relaxed) {
++        0 => preferred_port(),
++        p => p,
++    }
++}
++
++pub(crate) fn bind_listener() -> std::io::Result<(TcpListener, u16)> {
++    let preferred = preferred_port();
++    let (listener, bound) = crate::allnet::bind_tcp_loopback(preferred)?;
++    BOUND_PORT.store(bound, Ordering::Relaxed);
++    Ok((listener, bound))
++}
++
+ static GENERATE_KEY: AtomicUsize = AtomicUsize::new(0);
+ 
+ type GenerateKey = unsafe extern "system" fn(usize, *mut usize, *mut u8, u32, *const u8, u32, u32) -> i32;
+@@ -68,17 +84,21 @@ fn client(stream: TcpStream) -> std::io::Result<()> {
+     out.write_all(&reply)
+ }
+ 
+-fn serve() {
+-    match TcpListener::bind(("127.0.0.1", port())) {
+-        Ok(listener) => {
+-            log!("gs: server on 127.0.0.1:{}", port());
+-            for stream in listener.incoming().flatten() {
+-                std::thread::spawn(move || {
+-                    let _ = client(stream);
+-                });
+-            }
++fn serve(listener: TcpListener) {
++    for stream in listener.incoming().flatten() {
++        std::thread::spawn(move || {
++            let _ = client(stream);
++        });
++    }
++}
++
++fn start_server() {
++    match bind_listener() {
++        Ok((listener, bound)) => {
++            log!("gs: server on 127.0.0.1:{bound}");
++            std::thread::spawn(move || serve(listener));
+         }
+-        Err(e) => log!("gs: 127.0.0.1:{}: {e}", port()),
++        Err(e) => log!("gs: 127.0.0.1:{}: {e}", preferred_port()),
+     }
+ }
+ 
+@@ -111,10 +131,10 @@ pub(crate) fn init() {
+         Some(orig) => GENERATE_KEY.store(orig, Ordering::Relaxed),
+         None => log!("gs: BCryptGenerateSymmetricKey not imported"),
+     }
+-    std::thread::spawn(serve);
++    start_server();
+ }
+ 
+ /// The server only (Initial D ARCADE STAGE Zero's news pages, no ABAAS title).
+ pub(crate) fn init_plain() {
+-    std::thread::spawn(serve);
++    start_server();
+ }
+diff --git a/crates/payload-alls/src/idac.rs b/crates/payload-alls/src/idac.rs
+index fa2390a..7a15a5f 100644
+--- a/crates/payload-alls/src/idac.rs
++++ b/crates/payload-alls/src/idac.rs
+@@ -435,22 +435,21 @@ fn client(stream: TcpStream) -> std::io::Result<()> {
+     out.write_all(answer.as_bytes())
+ }
+ 
+-fn serve() {
+-    let port = crate::gs::port();
+-    match TcpListener::bind(("127.0.0.1", port)) {
+-        Ok(listener) => {
+-            log!("idac: server on 127.0.0.1:{port}");
+-            for stream in listener.incoming().flatten() {
+-                std::thread::spawn(move || {
+-                    let _ = client(stream);
+-                });
+-            }
+-        }
+-        Err(e) => log!("idac: 127.0.0.1:{port}: {e}"),
++fn serve(listener: TcpListener) {
++    for stream in listener.incoming().flatten() {
++        std::thread::spawn(move || {
++            let _ = client(stream);
++        });
+     }
+ }
+ 
+ pub(crate) fn init() {
+     let _ = std::fs::create_dir_all("Y:\\idac");
+-    std::thread::spawn(serve);
++    match crate::gs::bind_listener() {
++        Ok((listener, port)) => {
++            log!("idac: server on 127.0.0.1:{port}");
++            std::thread::spawn(move || serve(listener));
++        }
++        Err(e) => log!("idac: 127.0.0.1:{}: {e}", crate::gs::port()),
++    }
+ }
+diff --git a/crates/payload-alls/src/idz.rs b/crates/payload-alls/src/idz.rs
+index 3b95dd7..e83aaee 100644
+--- a/crates/payload-alls/src/idz.rs
++++ b/crates/payload-alls/src/idz.rs
+@@ -30,6 +30,7 @@ mod store;
+ use std::io::{Read, Write};
+ use std::net::{TcpListener, TcpStream};
+ use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU16, Ordering};
+ 
+ use aes::Aes128;
+ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+@@ -87,21 +88,48 @@ pub(crate) fn cards_wait() -> bool {
+     true
+ }
+ 
+-pub(crate) fn port() -> u16 {
++static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
++static ECHO_BOUND: [AtomicU16; 5] = [
++    AtomicU16::new(0),
++    AtomicU16::new(0),
++    AtomicU16::new(0),
++    AtomicU16::new(0),
++    AtomicU16::new(0),
++];
++
++fn preferred_port() -> u16 {
+     base_port() + 107
+ }
+ 
++pub(crate) fn port() -> u16 {
++    match BOUND_PORT.load(Ordering::Relaxed) {
++        0 => preferred_port(),
++        p => p,
++    }
++}
++
+ /// minime's echo ports on the router (its `idzPing`s).
+ const ECHO_PORTS: [u16; 5] = [10001, 10003, 10009, 10010, 10011];
+ 
++fn preferred_echo_port(i: usize) -> u16 {
++    base_port() + 108 + i as u16
++}
++
++fn echo_local_port(i: usize) -> u16 {
++    match ECHO_BOUND[i].load(Ordering::Relaxed) {
++        0 => preferred_echo_port(i),
++        p => p,
++    }
++}
++
+ /// A datagram to the router's `port`: the local echo socket's port, for the echo ports.
+ pub(crate) fn udp_echo_target(port: u16) -> Option<u16> {
+-    ECHO_PORTS.iter().position(|&p| p == port).map(|i| base_port() + 108 + i as u16)
++    ECHO_PORTS.iter().position(|&p| p == port).map(echo_local_port)
+ }
+ 
+ /// A datagram from local `port`: the router's echo port it stands for (the answer's source).
+ pub(crate) fn udp_echo_origin(port: u16) -> Option<u16> {
+-    (0..ECHO_PORTS.len()).find(|&i| base_port() + 108 + i as u16 == port).map(|i| ECHO_PORTS[i])
++    (0..ECHO_PORTS.len()).find(|&i| echo_local_port(i) == port).map(|i| ECHO_PORTS[i])
+ }
+ 
+ /// The answer to the game's HTTP GET of `path` on the router's port 80, for
+@@ -452,47 +480,45 @@ fn client(mut stream: TcpStream) -> std::io::Result<()> {
+     }
+ }
+ 
+-fn serve() {
+-    let port = port();
+-    match TcpListener::bind(("127.0.0.1", port)) {
+-        Ok(listener) => {
+-            log!("idz: userdb on 127.0.0.1:{port}");
+-            for stream in listener.incoming().flatten() {
+-                std::thread::spawn(move || {
+-                    if let Err(e) = client(stream) {
+-                        log!("idz: connection: {e}");
+-                    }
+-                });
+-            }
+-        }
+-        Err(e) => log!("idz: 127.0.0.1:{port}: {e}"),
+-    }
+-}
+-
+-/// The echo sockets: each datagram sent back.
+-fn echo(port: u16) {
+-    match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+-        Ok(socket) => {
+-            let mut buf = [0u8; 2048];
+-            while let Ok((n, from)) = socket.recv_from(&mut buf) {
+-                let _ = socket.send_to(&buf[..n], from);
++fn serve(listener: TcpListener) {
++    for stream in listener.incoming().flatten() {
++        std::thread::spawn(move || {
++            if let Err(e) = client(stream) {
++                log!("idz: connection: {e}");
+             }
+-        }
+-        Err(e) => log!("idz: echo port {port}: {e}"),
++        });
+     }
+ }
+ 
+ pub(crate) fn init() {
+     let _ = std::fs::create_dir_all(store::DIR);
+     let _ = std::fs::create_dir_all(store::DIR2);
+-    // the handshake's RSA computed before the game connects
+-    std::thread::spawn(|| {
+-        handshake();
+-        serve();
+-    });
+-    for port in ECHO_PORTS {
+-        if let Some(local) = udp_echo_target(port) {
+-            std::thread::spawn(move || echo(local));
++    let preferred = preferred_port();
++    match crate::allnet::bind_tcp_loopback(preferred) {
++        Ok((listener, bound)) => {
++            BOUND_PORT.store(bound, Ordering::Relaxed);
++            log!("idz: userdb on 127.0.0.1:{bound}");
++            // the handshake's RSA computed before the game connects
++            std::thread::spawn(move || {
++                handshake();
++                serve(listener);
++            });
++        }
++        Err(e) => log!("idz: 127.0.0.1:{preferred}: {e}"),
++    }
++    for i in 0..ECHO_PORTS.len() {
++        let pref = preferred_echo_port(i);
++        match crate::udp::bind_udp_loopback(pref) {
++            Ok((socket, bound)) => {
++                ECHO_BOUND[i].store(bound, Ordering::Relaxed);
++                std::thread::spawn(move || {
++                    let mut buf = [0u8; 2048];
++                    while let Ok((n, from)) = socket.recv_from(&mut buf) {
++                        let _ = socket.send_to(&buf[..n], from);
++                    }
++                });
++            }
++            Err(e) => log!("idz: echo port {pref}: {e}"),
+         }
+     }
+ }
+diff --git a/crates/payload-alls/src/indrun.rs b/crates/payload-alls/src/indrun.rs
+index e664f0c..6de5a19 100644
+--- a/crates/payload-alls/src/indrun.rs
++++ b/crates/payload-alls/src/indrun.rs
+@@ -111,6 +111,7 @@ fn hook(base: usize) {
+         iat::hook_module(base, "kernel32.dll", "K32EnumProcesses", enum_processes as *const () as usize);
+         iat::hook_module(base, "advapi32.dll", "GetUserNameW", get_user_name_w as *const () as usize);
+     }
++    crate::registry::hook_module_if_needed(base);
+ }
+ 
+ /// A module just loaded: IndRun.dll gets the hooks.
+diff --git a/crates/payload-alls/src/registry.rs b/crates/payload-alls/src/registry.rs
+index 5d07121..5d4b9fa 100644
+--- a/crates/payload-alls/src/registry.rs
++++ b/crates/payload-alls/src/registry.rs
+@@ -3,19 +3,27 @@
+ //! Written in the 64-bit view at each start, from the payload options. Values per segatools'
+ //! `platform/` (nusec, misc, amvideo, vfs; public domain).
+ 
++use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use wal_payload_common::{iat, log};
+ use windows_sys::Win32::System::Registry::{
+     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, KEY_WRITE, REG_BINARY, REG_DWORD,
+     REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExA, RegCreateKeyExW, RegGetValueA,
+-    RegGetValueW, RegOpenKeyExA, RegOpenKeyExW, RegSetValueExW,
++    RegGetValueW, RegOpenKeyA, RegOpenKeyExA, RegOpenKeyExW, RegOpenKeyW, RegSetValueExW,
+ };
+ 
+ const SYSTEM_PREFIX: &str = "SYSTEM\\SEGA\\SystemProperty";
+ const HKCU_PREFIX: &str = "Software\\WAL\\ALLS\\";
+ 
+ static USE_HKCU: AtomicBool = AtomicBool::new(false);
++static OPEN_PREFIXES: Mutex<Vec<(usize, &'static str)>> = Mutex::new(Vec::new());
++
++#[derive(Debug, PartialEq, Eq)]
++enum Redirect {
++    Hkcu(String),
++    Intermediate(&'static str),
++}
+ 
+ pub(crate) enum Value<'a> {
+     Dword(u32),
+@@ -93,6 +101,59 @@ fn is_sega_property(subkey: &str) -> bool {
+             .is_none_or(|&b| b == b'\\')
+ }
+ 
++fn classify_subkey(parent: Option<&str>, subkey: &str) -> Option<Redirect> {
++    let parent = parent?;
++    let trimmed = subkey.trim_matches('\\');
++    let full = if parent.is_empty() {
++        trimmed.to_string()
++    } else if trimmed.is_empty() {
++        parent.to_string()
++    } else {
++        format!("{parent}\\{trimmed}")
++    };
++    if is_sega_property(&full) {
++        Some(Redirect::Hkcu(format!("{HKCU_PREFIX}{full}")))
++    } else if full.eq_ignore_ascii_case("SYSTEM") {
++        Some(Redirect::Intermediate("SYSTEM"))
++    } else if full.eq_ignore_ascii_case("SYSTEM\\SEGA") {
++        Some(Redirect::Intermediate("SYSTEM\\SEGA"))
++    } else {
++        None
++    }
++}
++
++fn parent_prefix(hkey: HKEY) -> Option<&'static str> {
++    if hkey == HKEY_LOCAL_MACHINE {
++        return Some("");
++    }
++    let guard = OPEN_PREFIXES.lock().unwrap_or_else(|e| e.into_inner());
++    guard
++        .iter()
++        .find(|&&(h, _)| h == hkey as usize)
++        .map(|&(_, p)| p)
++}
++
++fn remember_intermediate(result: *mut HKEY, prefix: &'static str) {
++    if result.is_null() {
++        return;
++    }
++    let h = unsafe { *result } as usize;
++    if h == 0 {
++        return;
++    }
++    let mut guard = OPEN_PREFIXES.lock().unwrap_or_else(|e| e.into_inner());
++    guard.retain(|&(k, _)| k != h);
++    guard.push((h, prefix));
++}
++
++unsafe extern "system" fn reg_close_key(hkey: HKEY) -> i32 {
++    if hkey != HKEY_LOCAL_MACHINE && hkey != HKEY_CURRENT_USER && !hkey.is_null() {
++        let mut guard = OPEN_PREFIXES.lock().unwrap_or_else(|e| e.into_inner());
++        guard.retain(|&(k, _)| k != hkey as usize);
++    }
++    unsafe { RegCloseKey(hkey) as i32 }
++}
++
+ unsafe extern "system" fn reg_open_key_ex_w(
+     hkey: HKEY,
+     subkey: *const u16,
+@@ -100,12 +161,24 @@ unsafe extern "system" fn reg_open_key_ex_w(
+     sam: u32,
+     result: *mut HKEY,
+ ) -> i32 {
+-    if hkey == HKEY_LOCAL_MACHINE && !subkey.is_null() {
++    if !subkey.is_null()
++        && let Some(parent) = parent_prefix(hkey)
++    {
+         let len = (0..).take_while(|&i| unsafe { *subkey.add(i) } != 0).count();
+         let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(subkey, len) });
+-        if is_sega_property(&s) {
+-            let redirected = wide(&format!("{HKCU_PREFIX}{}", s.trim_start_matches('\\')));
+-            return unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, redirected.as_ptr(), options, sam, result) as i32 };
++        match classify_subkey(Some(parent), &s) {
++            Some(Redirect::Hkcu(rel)) => {
++                let redirected = wide(&rel);
++                return unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, redirected.as_ptr(), options, sam, result) as i32 };
++            }
++            Some(Redirect::Intermediate(prefix)) => {
++                let rc = unsafe { RegOpenKeyExW(hkey, subkey, options, sam, result) as i32 };
++                if rc == 0 {
++                    remember_intermediate(result, prefix);
++                }
++                return rc;
++            }
++            None => {}
+         }
+     }
+     unsafe { RegOpenKeyExW(hkey, subkey, options, sam, result) as i32 }
+@@ -118,18 +191,87 @@ unsafe extern "system" fn reg_open_key_ex_a(
+     sam: u32,
+     result: *mut HKEY,
+ ) -> i32 {
+-    if hkey == HKEY_LOCAL_MACHINE && !subkey.is_null() {
++    if !subkey.is_null()
++        && let Some(parent) = parent_prefix(hkey)
++    {
+         let len = (0..).take_while(|&i| unsafe { *subkey.add(i) } != 0).count();
+         let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(subkey, len) });
+-        if is_sega_property(&s) {
+-            let mut redirected = format!("{HKCU_PREFIX}{}", s.trim_start_matches('\\')).into_bytes();
+-            redirected.push(0);
+-            return unsafe { RegOpenKeyExA(HKEY_CURRENT_USER, redirected.as_ptr(), options, sam, result) as i32 };
++        match classify_subkey(Some(parent), &s) {
++            Some(Redirect::Hkcu(rel)) => {
++                let mut redirected = rel.into_bytes();
++                redirected.push(0);
++                return unsafe { RegOpenKeyExA(HKEY_CURRENT_USER, redirected.as_ptr(), options, sam, result) as i32 };
++            }
++            Some(Redirect::Intermediate(prefix)) => {
++                let rc = unsafe { RegOpenKeyExA(hkey, subkey, options, sam, result) as i32 };
++                if rc == 0 {
++                    remember_intermediate(result, prefix);
++                }
++                return rc;
++            }
++            None => {}
+         }
+     }
+     unsafe { RegOpenKeyExA(hkey, subkey, options, sam, result) as i32 }
+ }
+ 
++unsafe extern "system" fn reg_open_key_w(
++    hkey: HKEY,
++    subkey: *const u16,
++    result: *mut HKEY,
++) -> i32 {
++    if !subkey.is_null()
++        && let Some(parent) = parent_prefix(hkey)
++    {
++        let len = (0..).take_while(|&i| unsafe { *subkey.add(i) } != 0).count();
++        let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(subkey, len) });
++        match classify_subkey(Some(parent), &s) {
++            Some(Redirect::Hkcu(rel)) => {
++                let redirected = wide(&rel);
++                return unsafe { RegOpenKeyW(HKEY_CURRENT_USER, redirected.as_ptr(), result) as i32 };
++            }
++            Some(Redirect::Intermediate(prefix)) => {
++                let rc = unsafe { RegOpenKeyW(hkey, subkey, result) as i32 };
++                if rc == 0 {
++                    remember_intermediate(result, prefix);
++                }
++                return rc;
++            }
++            None => {}
++        }
++    }
++    unsafe { RegOpenKeyW(hkey, subkey, result) as i32 }
++}
++
++unsafe extern "system" fn reg_open_key_a(
++    hkey: HKEY,
++    subkey: *const u8,
++    result: *mut HKEY,
++) -> i32 {
++    if !subkey.is_null()
++        && let Some(parent) = parent_prefix(hkey)
++    {
++        let len = (0..).take_while(|&i| unsafe { *subkey.add(i) } != 0).count();
++        let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(subkey, len) });
++        match classify_subkey(Some(parent), &s) {
++            Some(Redirect::Hkcu(rel)) => {
++                let mut redirected = rel.into_bytes();
++                redirected.push(0);
++                return unsafe { RegOpenKeyA(HKEY_CURRENT_USER, redirected.as_ptr(), result) as i32 };
++            }
++            Some(Redirect::Intermediate(prefix)) => {
++                let rc = unsafe { RegOpenKeyA(hkey, subkey, result) as i32 };
++                if rc == 0 {
++                    remember_intermediate(result, prefix);
++                }
++                return rc;
++            }
++            None => {}
++        }
++    }
++    unsafe { RegOpenKeyA(hkey, subkey, result) as i32 }
++}
++
+ unsafe extern "system" fn reg_create_key_ex_w(
+     hkey: HKEY,
+     subkey: *const u16,
+@@ -141,11 +283,13 @@ unsafe extern "system" fn reg_create_key_ex_w(
+     result: *mut HKEY,
+     disp: *mut u32,
+ ) -> i32 {
+-    if hkey == HKEY_LOCAL_MACHINE && !subkey.is_null() {
++    if !subkey.is_null()
++        && let Some(parent) = parent_prefix(hkey)
++    {
+         let len = (0..).take_while(|&i| unsafe { *subkey.add(i) } != 0).count();
+         let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(subkey, len) });
+-        if is_sega_property(&s) {
+-            let redirected = wide(&format!("{HKCU_PREFIX}{}", s.trim_start_matches('\\')));
++        if let Some(Redirect::Hkcu(rel)) = classify_subkey(Some(parent), &s) {
++            let redirected = wide(&rel);
+             return unsafe {
+                 RegCreateKeyExW(
+                     HKEY_CURRENT_USER,
+@@ -175,11 +319,13 @@ unsafe extern "system" fn reg_create_key_ex_a(
+     result: *mut HKEY,
+     disp: *mut u32,
+ ) -> i32 {
+-    if hkey == HKEY_LOCAL_MACHINE && !subkey.is_null() {
++    if !subkey.is_null()
++        && let Some(parent) = parent_prefix(hkey)
++    {
+         let len = (0..).take_while(|&i| unsafe { *subkey.add(i) } != 0).count();
+         let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(subkey, len) });
+-        if is_sega_property(&s) {
+-            let mut redirected = format!("{HKCU_PREFIX}{}", s.trim_start_matches('\\')).into_bytes();
++        if let Some(Redirect::Hkcu(rel)) = classify_subkey(Some(parent), &s) {
++            let mut redirected = rel.into_bytes();
+             redirected.push(0);
+             return unsafe {
+                 RegCreateKeyExA(
+@@ -208,11 +354,13 @@ unsafe extern "system" fn reg_get_value_w(
+     pv_data: *mut core::ffi::c_void,
+     pcb_data: *mut u32,
+ ) -> i32 {
+-    if hkey == HKEY_LOCAL_MACHINE && !subkey.is_null() {
++    if !subkey.is_null()
++        && let Some(parent) = parent_prefix(hkey)
++    {
+         let len = (0..).take_while(|&i| unsafe { *subkey.add(i) } != 0).count();
+         let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(subkey, len) });
+-        if is_sega_property(&s) {
+-            let redirected = wide(&format!("{HKCU_PREFIX}{}", s.trim_start_matches('\\')));
++        if let Some(Redirect::Hkcu(rel)) = classify_subkey(Some(parent), &s) {
++            let redirected = wide(&rel);
+             return unsafe {
+                 RegGetValueW(HKEY_CURRENT_USER, redirected.as_ptr(), value, flags, pdw_type, pv_data, pcb_data) as i32
+             };
+@@ -230,11 +378,13 @@ unsafe extern "system" fn reg_get_value_a(
+     pv_data: *mut core::ffi::c_void,
+     pcb_data: *mut u32,
+ ) -> i32 {
+-    if hkey == HKEY_LOCAL_MACHINE && !subkey.is_null() {
++    if !subkey.is_null()
++        && let Some(parent) = parent_prefix(hkey)
++    {
+         let len = (0..).take_while(|&i| unsafe { *subkey.add(i) } != 0).count();
+         let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(subkey, len) });
+-        if is_sega_property(&s) {
+-            let mut redirected = format!("{HKCU_PREFIX}{}", s.trim_start_matches('\\')).into_bytes();
++        if let Some(Redirect::Hkcu(rel)) = classify_subkey(Some(parent), &s) {
++            let mut redirected = rel.into_bytes();
+             redirected.push(0);
+             return unsafe {
+                 RegGetValueA(HKEY_CURRENT_USER, redirected.as_ptr(), value, flags, pdw_type, pv_data, pcb_data) as i32
+@@ -268,43 +418,64 @@ fn can_write_hklm() -> bool {
+     }
+ }
+ 
+-/// Redirects `HKLM\SYSTEM\SEGA\SystemProperty` opens/creates/reads to HKCU
+-/// when unelevated Windows denies writing to HKLM (both in `amdaemon.exe`
+-/// and in the game process itself).
+-pub(crate) fn install_hooks() {
+-    if !USE_HKCU.load(Ordering::Relaxed) {
+-        if can_write_hklm() {
+-            return;
+-        }
+-        USE_HKCU.store(true, Ordering::Relaxed);
+-    }
++pub(crate) fn hook_module(base: usize) -> usize {
+     let mut hooked = 0usize;
++    let fns: [(&str, usize); 9] = [
++        ("RegOpenKeyExW", reg_open_key_ex_w as *const () as usize),
++        ("RegOpenKeyExA", reg_open_key_ex_a as *const () as usize),
++        ("RegOpenKeyW", reg_open_key_w as *const () as usize),
++        ("RegOpenKeyA", reg_open_key_a as *const () as usize),
++        ("RegCreateKeyExW", reg_create_key_ex_w as *const () as usize),
++        ("RegCreateKeyExA", reg_create_key_ex_a as *const () as usize),
++        ("RegGetValueW", reg_get_value_w as *const () as usize),
++        ("RegGetValueA", reg_get_value_a as *const () as usize),
++        ("RegCloseKey", reg_close_key as *const () as usize),
++    ];
+     unsafe {
+         for dll in [
+             "advapi32.dll",
+             "kernelbase.dll",
++            "kernel32.dll",
+             "api-ms-win-core-registry-l1-1-0.dll",
++            "api-ms-win-core-registry-l1-1-1.dll",
++            "api-ms-win-core-registry-l2-1-0.dll",
+         ] {
+-            if iat::hook(dll, "RegOpenKeyExW", reg_open_key_ex_w as *const () as usize).is_some() {
+-                hooked += 1;
+-            }
+-            if iat::hook(dll, "RegOpenKeyExA", reg_open_key_ex_a as *const () as usize).is_some() {
+-                hooked += 1;
+-            }
+-            if iat::hook(dll, "RegCreateKeyExW", reg_create_key_ex_w as *const () as usize).is_some() {
+-                hooked += 1;
+-            }
+-            if iat::hook(dll, "RegCreateKeyExA", reg_create_key_ex_a as *const () as usize).is_some() {
+-                hooked += 1;
+-            }
+-            if iat::hook(dll, "RegGetValueW", reg_get_value_w as *const () as usize).is_some() {
+-                hooked += 1;
+-            }
+-            if iat::hook(dll, "RegGetValueA", reg_get_value_a as *const () as usize).is_some() {
+-                hooked += 1;
++            for (name, replacement) in fns {
++                if iat::hook_module(base, dll, name, replacement).is_some() {
++                    hooked += 1;
++                }
+             }
+         }
+     }
++    hooked
++}
++
++/// Installs the HKCU registry hooks on a dynamically loaded module (such as
++/// `IndRun.dll`, #13 and #21) when unelevated Windows fell back to HKCU.
++pub(crate) fn hook_module_if_needed(base: usize) {
++    if !USE_HKCU.load(Ordering::Relaxed) {
++        if can_write_hklm() {
++            return;
++        }
++        USE_HKCU.store(true, Ordering::Relaxed);
++    }
++    let hooked = hook_module(base);
++    if hooked > 0 {
++        log!("alls: redirected HKLM\\{SYSTEM_PREFIX} in module {base:#x} ({hooked} IAT hooks)");
++    }
++}
++
++/// Redirects `HKLM\SYSTEM\SEGA\SystemProperty` opens/creates/reads to HKCU
++/// when unelevated Windows denies writing to HKLM (both in `amdaemon.exe`
++/// and in the game process itself).
++pub(crate) fn install_hooks() {
++    if !USE_HKCU.load(Ordering::Relaxed) {
++        if can_write_hklm() {
++            return;
++        }
++        USE_HKCU.store(true, Ordering::Relaxed);
++    }
++    let hooked = hook_module(iat::game_module());
+     log!("alls: redirecting HKLM\\{SYSTEM_PREFIX} to HKCU\\{HKCU_PREFIX}{SYSTEM_PREFIX} ({hooked} IAT hooks)");
+ }
+ 
+@@ -388,3 +559,39 @@ pub(crate) fn write(cab: &Cabinet, video_dll: &str) {
+     set("sgsetdisplaysetting\\CurrentSetting", &display);
+     log!("alls: system registry written (game {}, platform {}, region {})", cab.game_id, cab.platform_id, cab.region);
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn classify_subkey_redirects_direct_and_multi_step_opens() {
++        assert_eq!(
++            classify_subkey(Some(""), "SYSTEM\\SEGA\\SystemProperty\\static"),
++            Some(Redirect::Hkcu(
++                "Software\\WAL\\ALLS\\SYSTEM\\SEGA\\SystemProperty\\static".into()
++            ))
++        );
++        assert_eq!(
++            classify_subkey(Some(""), "SYSTEM"),
++            Some(Redirect::Intermediate("SYSTEM"))
++        );
++        assert_eq!(
++            classify_subkey(Some("SYSTEM"), "SEGA"),
++            Some(Redirect::Intermediate("SYSTEM\\SEGA"))
++        );
++        assert_eq!(
++            classify_subkey(Some("SYSTEM"), "SEGA\\SystemProperty\\static"),
++            Some(Redirect::Hkcu(
++                "Software\\WAL\\ALLS\\SYSTEM\\SEGA\\SystemProperty\\static".into()
++            ))
++        );
++        assert_eq!(
++            classify_subkey(Some("SYSTEM\\SEGA"), "SystemProperty\\mount"),
++            Some(Redirect::Hkcu(
++                "Software\\WAL\\ALLS\\SYSTEM\\SEGA\\SystemProperty\\mount".into()
++            ))
++        );
++        assert_eq!(classify_subkey(Some(""), "SOFTWARE\\Microsoft"), None);
++    }
++}
+diff --git a/crates/payload-alls/src/udp.rs b/crates/payload-alls/src/udp.rs
+index b65a7d7..10fb888 100644
+--- a/crates/payload-alls/src/udp.rs
++++ b/crates/payload-alls/src/udp.rs
+@@ -11,9 +11,11 @@
+ //! 127.0.0.1:`WAL_PORT`+105 / +106 and come back from the router's port; Initial D ARCADE STAGE
+ //! Zero's (minime's ping ports 10001, 10003, 10010, 10011: `idz.rs`) the same way.
+ 
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+ 
+ use wal_payload_common::{iat, log};
++use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+ 
+ static BIND: AtomicUsize = AtomicUsize::new(0);
+ static SEND_TO: AtomicUsize = AtomicUsize::new(0);
+@@ -21,14 +23,41 @@ static RECV_FROM: AtomicUsize = AtomicUsize::new(0);
+ static TRACES: AtomicUsize = AtomicUsize::new(0);
+ /// Only the echo servers redirected ([`init_echo`]).
+ static ECHO_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++static ECHO_BOUND: [AtomicU16; 2] = [AtomicU16::new(0), AtomicU16::new(0)];
+ 
+ /// The game server's echo ports on the router.
+ const ECHO_PORTS: [u16; 2] = [20001, 20002];
+ 
+-fn echo_port(i: usize) -> u16 {
++fn preferred_echo_port(i: usize) -> u16 {
+     std::env::var("WAL_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(wal_protocol::DEFAULT_PORT) + 105 + i as u16
+ }
+ 
++fn echo_port(i: usize) -> u16 {
++    match ECHO_BOUND[i].load(Ordering::Relaxed) {
++        0 => preferred_echo_port(i),
++        p => p,
++    }
++}
++
++pub(crate) fn bind_udp_loopback(preferred: u16) -> std::io::Result<(std::net::UdpSocket, u16)> {
++    match std::net::UdpSocket::bind(("127.0.0.1", preferred)) {
++        Ok(s) => Ok((s, preferred)),
++        Err(_) => {
++            let s = std::net::UdpSocket::bind(("127.0.0.1", 0))?;
++            let p = s.local_addr()?.port();
++            Ok((s, p))
++        }
++    }
++}
++
++fn is_wine() -> bool {
++    static WINE: OnceLock<bool> = OnceLock::new();
++    *WINE.get_or_init(|| unsafe {
++        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
++        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
++    })
++}
++
+ /// A datagram to the router's echo port: the local echo socket's address.
+ fn echo_target(address: *const u8, length: i32) -> Option<[u8; 16]> {
+     if address.is_null() || length < 16 {
+@@ -82,14 +111,17 @@ fn bound(addr: [u8; 4]) -> Option<[u8; 4]> {
+     (addr == crate::netenv::iface()).then_some([0, 0, 0, 0])
+ }
+ 
+-fn sent(addr: [u8; 4]) -> Option<[u8; 4]> {
+-    let subnet = crate::netenv::iface();
++fn sent_for(addr: [u8; 4], subnet: [u8; 4], wine: bool) -> Option<[u8; 4]> {
+     if addr == [255; 4] || (addr[..3] == subnet[..3] && addr[3] == 255) {
+-        return Some([127, 255, 255, 255]);
++        return Some(if wine { [127, 255, 255, 255] } else { [127, 0, 0, 1] });
+     }
+     (addr[..3] == subnet[..3]).then_some([127, 0, 0, 1])
+ }
+ 
++fn sent(addr: [u8; 4]) -> Option<[u8; 4]> {
++    sent_for(addr, crate::netenv::iface(), is_wine())
++}
++
+ unsafe extern "system" fn bind(socket: usize, address: *const u8, length: i32) -> i32 {
+     let real: unsafe extern "system" fn(usize, *const u8, i32) -> i32 = unsafe { std::mem::transmute(BIND.load(Ordering::Relaxed)) };
+     if ECHO_ONLY.load(Ordering::Relaxed) {
+@@ -180,14 +212,55 @@ pub(crate) fn init_with_echo() {
+ 
+ fn serve_echo() {
+     for i in 0..ECHO_PORTS.len() {
+-        std::thread::spawn(move || match std::net::UdpSocket::bind(("127.0.0.1", echo_port(i))) {
+-            Ok(socket) => {
+-                let mut buf = [0u8; 2048];
+-                while let Ok((n, from)) = socket.recv_from(&mut buf) {
+-                    let _ = socket.send_to(&buf[..n], from);
++        let preferred = preferred_echo_port(i);
++        match bind_udp_loopback(preferred) {
++            Ok((socket, bound)) => {
++                ECHO_BOUND[i].store(bound, Ordering::Relaxed);
++                if bound != preferred {
++                    log!("udp: echo port {preferred} unavailable, using 127.0.0.1:{bound}");
+                 }
++                std::thread::spawn(move || {
++                    let mut buf = [0u8; 2048];
++                    while let Ok((n, from)) = socket.recv_from(&mut buf) {
++                        let _ = socket.send_to(&buf[..n], from);
++                    }
++                });
+             }
+-            Err(e) => log!("udp: echo port {}: {e}", echo_port(i)),
+-        });
++            Err(e) => log!("udp: echo port {preferred}: {e}"),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn broadcast_uses_loopback_broadcast_on_wine_and_localhost_on_native_windows() {
++        let subnet = [192, 168, 149, 205];
++        assert_eq!(sent_for([255; 4], subnet, true), Some([127, 255, 255, 255]));
++        assert_eq!(
++            sent_for([192, 168, 149, 255], subnet, true),
++            Some([127, 255, 255, 255])
++        );
++        // Native Windows Winsock2 rejects/drops 127.255.255.255 (Zero Error 800, #21).
++        assert_eq!(sent_for([255; 4], subnet, false), Some([127, 0, 0, 1]));
++        assert_eq!(
++            sent_for([192, 168, 149, 255], subnet, false),
++            Some([127, 0, 0, 1])
++        );
++        assert_eq!(
++            sent_for([192, 168, 149, 1], subnet, false),
++            Some([127, 0, 0, 1])
++        );
++    }
++
++    #[test]
++    fn bind_udp_loopback_falls_back_when_preferred_port_is_busy() {
++        let held = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
++        let busy = held.local_addr().unwrap().port();
++        let (_sock, actual) = bind_udp_loopback(busy).unwrap();
++        assert_ne!(actual, 0);
++        assert_ne!(actual, busy);
+     }
+ }
+diff --git a/crates/winhost/src/main.rs b/crates/winhost/src/main.rs
+index c17fa69..c3e2046 100644
+--- a/crates/winhost/src/main.rs
++++ b/crates/winhost/src/main.rs
+@@ -206,6 +206,7 @@ fn run(profile: &Profile, args: &Args, script: Option<script::Script>) -> Result
+                 Err(_) => profile.path(src),
+             };
+             std::fs::copy(&src, &dst).with_context(|| format!("initial file {} -> {}", src.display(), dst.display()))?;
++            rundir::clear_readonly(&dst);
+         }
+     }
+     if !args.dry_run {
