@@ -6,6 +6,8 @@ All notable changes to this launcher. The format follows
 
 ## Unreleased
 
+## 0.6.9 - 2026-12-02
+
 ### Fixed
 
 - Windows: Initial D THE ARCADE Season 5 and Arcade Stage Zero Ver. 2 no
