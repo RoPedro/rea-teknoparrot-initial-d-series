@@ -6,6 +6,8 @@ All notable changes to this launcher. The format follows
 
 ## Unreleased
 
+## 0.6.10 - 2026-12-03
+
 ### Fixed
 
 - Windows: `amdaemon.exe` in Initial D THE ARCADE (Season 3 / Season 5) and
