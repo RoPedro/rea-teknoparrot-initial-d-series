@@ -439,13 +439,94 @@ fn append_wal_logs(
         if lines.is_empty() {
             continue;
         }
-        let start = lines.len().saturating_sub(80);
+        const HEAD: usize = 35;
+        const TAIL: usize = 65;
         let _ = writeln!(out, "# --- {label} ---");
-        for line in &lines[start..] {
-            let _ = writeln!(out, "{line}");
+        if lines.len() <= HEAD + TAIL {
+            for line in &lines {
+                let _ = writeln!(out, "{line}");
+            }
+        } else {
+            for line in &lines[..HEAD] {
+                let _ = writeln!(out, "{line}");
+            }
+            let omitted = lines.len() - HEAD - TAIL;
+            let _ = writeln!(out, "# ... ({omitted} lines omitted) ...");
+            for line in &lines[lines.len() - TAIL..] {
+                let _ = writeln!(out, "{line}");
+            }
         }
     }
 }
+
+/// Returns the plain target path when a `QueryDosDeviceW` entry is a leftover `DefineDosDevice`
+/// mapping pointing inside `data_dir` (`#22`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stale_subst_target<'a>(entry: &'a str, data_dir: &Path) -> Option<&'a str> {
+    let path = entry.strip_prefix(r"\??\")?;
+    let raw_base = data_dir.to_string_lossy();
+    let base = raw_base
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw_base)
+        .replace('/', r"\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return None;
+    }
+    let norm = path.replace('/', r"\").to_ascii_lowercase();
+    let matches = norm == base
+        || (norm.starts_with(&base) && norm.as_bytes().get(base.len()) == Some(&b'\\'));
+    matches.then_some(path)
+}
+
+/// Removes any leftover `DefineDosDevice` mappings pointing inside `data_dir` across `A:`..`Z:`
+/// (`#22`).
+#[cfg(windows)]
+pub fn cleanup_stale_subst_drives(data_dir: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        DDD_EXACT_MATCH_ON_REMOVE, DDD_RAW_TARGET_PATH, DDD_REMOVE_DEFINITION, DefineDosDeviceW,
+        QueryDosDeviceW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let mut buf = vec![0u16; 8192];
+    for b in b'A'..=b'Z' {
+        if matches!(b, b'C' | b'Z') {
+            continue;
+        }
+        let device = format!("{}:", b as char);
+        let dev_w = wide(&device);
+        let n =
+            unsafe { QueryDosDeviceW(dev_w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 {
+            continue;
+        }
+        for slice in buf[..n.min(buf.len())].split(|&c| c == 0) {
+            if slice.is_empty() {
+                continue;
+            }
+            let entry = String::from_utf16_lossy(slice);
+            if let Some(target) = stale_subst_target(&entry, data_dir) {
+                let removed = unsafe {
+                    DefineDosDeviceW(
+                        DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+                        dev_w.as_ptr(),
+                        wide(target).as_ptr(),
+                    ) != 0
+                        || DefineDosDeviceW(
+                            DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+                            dev_w.as_ptr(),
+                            wide(&entry).as_ptr(),
+                        ) != 0
+                };
+                let _ = removed;
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn cleanup_stale_subst_drives(_data_dir: &Path) {}
 
 /// True for a symbolic link or (on Windows) an NTFS directory junction / reparse point.
 fn is_link(m: &fs::Metadata) -> bool {
@@ -738,6 +819,9 @@ pub fn run(p: &Prepared, feed: &Feed, stop: &AtomicBool) -> Result<Outcome> {
         writeln!(log.lock().unwrap(), "# starting again")?;
         run_once(p, feed, stop, &log, None)
     });
+    if let Some(data_dir) = p.writable.first() {
+        cleanup_stale_subst_drives(data_dir);
+    }
     append_wal_logs(
         &mut *log.lock().unwrap(),
         p.route,
@@ -1314,5 +1398,59 @@ mod tests {
             !flycast_saves_on_stop(false),
             "the control: TERM to the whole session loses the save"
         );
+    }
+
+    #[test]
+    fn append_wal_logs_preserves_daemon_head_and_game_tail_when_long() {
+        let t = tempfile::tempdir().unwrap();
+        let wal_root = t.path().join("wal");
+        let rt = t.path().join("rt");
+        let run_dir = wal_root.join("run/alls/initial-d-arcade-stage-zero-ver-2");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&rt).unwrap();
+
+        let mut content = String::new();
+        content.push_str("[amdaemon.exe] alls: amdaemon devices emulated\n");
+        for i in 0..130 {
+            content.push_str(&format!("[InitialD0_DX11_Nu.exe] iat: hook #{i}\n"));
+        }
+        content.push_str("[InitialD0_DX11_Nu.exe] game final line\n");
+        fs::write(run_dir.join("wal-alls.log"), content).unwrap();
+
+        let mut out = Vec::new();
+        append_wal_logs(
+            &mut out,
+            Route::Wal {
+                system: "seganu",
+                profile: "initial-d-arcade-stage-zero-ver-2",
+            },
+            &wal_root,
+            &rt,
+            std::time::SystemTime::now(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("[amdaemon.exe] alls: amdaemon devices emulated"),
+            "daemon head should be preserved (#24), got:\n{text}"
+        );
+        assert!(text.contains("[InitialD0_DX11_Nu.exe] game final line"));
+    }
+
+    #[test]
+    fn stale_subst_target_matches_only_launcher_data_dir() {
+        let data = Path::new(r"C:\Users\jay\AppData\Local\rea-initiald");
+        assert_eq!(
+            stale_subst_target(
+                r"\??\C:\Users\jay\AppData\Local\rea-initiald\runtimes\ta5\AMFS",
+                data
+            ),
+            Some(r"C:\Users\jay\AppData\Local\rea-initiald\runtimes\ta5\AMFS")
+        );
+        assert_eq!(stale_subst_target(r"\Device\HarddiskVolume3", data), None);
+        assert_eq!(
+            stale_subst_target(r"\??\C:\Users\jay\AppData\Local\rea-initiald-other\x", data),
+            None
+        );
+        assert_eq!(stale_subst_target(r"\??\E:\Games\External", data), None);
     }
 }

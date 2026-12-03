@@ -6,6 +6,36 @@ All notable changes to this launcher. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- Windows: `amdaemon.exe` in Initial D THE ARCADE (Season 3 / Season 5) and
+  Arcade Stage Zero Ver. 2 can no longer remove `127.0.0.1` from the host PC's
+  loopback interface (`Loopback Pseudo-Interface 1`) when run elevated (#19,
+  #24, #25, #27). `patches/wal/0011` intercepts `amdaemon.exe`'s `netsh` child
+  calls in `wal_alls` so localhost sockets (`127.0.0.1:33700` input/IO4 pipe
+  and `ALL.Net` servers) stay connected throughout boot and across sessions,
+  and `arcade-launcher.exe` attempts to restore `127.0.0.1` (or prints the
+  one-line `netsh` recovery command) if an earlier run already removed it.
+- Windows: cabinet drive letters (`E:` and `Y:`) are now redirected in-process
+  by the payload (`WAL_DRIVES`, upstream `fe8375e` + `3934b50`), and
+  `arcade-launcher.exe` leaves any drive letter already in use on the player's
+  PC untouched instead of shadowing it with `DefineDosDevice` (#22, #27).
+  External or secondary `E:` drives stay visible in Windows Explorer, running
+  as Administrator is no longer needed when `E:` is a real disk, and both
+  `arcade-launcher.exe` and `initiald-launcher.exe` sweep leftover `subst` /
+  `DefineDosDevice` mappings at startup and session exit (#22).
+- Initial D 8: RingEdge PCP services (`mxgcatcher` on `127.0.0.1:40110`, #28)
+  no longer abort 32-bit games after ~40 s with `failed to spawn thread`
+  (`0xc0000409`, Win32 `ERROR_NOT_ENOUGH_MEMORY`) under rapid `request=isupdate`
+  polling. `patches/wal/0011` bounds concurrent PCP handler threads with 64 KiB
+  stacks, falls back to inline handling instead of panicking on spawn failure,
+  and throttles repetitive PCP poll logs.
+- Arcade Stage Zero Ver. 2 and Stage 6 / 7 / 8: ported upstream `WAL_PATCHES`
+  fixes skipping Zero's `STEER ADJUSTMENTS` boot wait (`37db076`, #24) and the
+  fresh-install card stocker / roller cleaning prompt on Stage 6, 7, and 8
+  (`e1dd527`), and preserved both the daemon startup head and the game exit tail
+  when appending long `wal-*.log` files into `session.log` (#24).
+
 ## 0.6.9 - 2026-12-02
 
 ### Fixed

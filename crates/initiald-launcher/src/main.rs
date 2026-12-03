@@ -185,6 +185,7 @@ fn config(paths: &HubPaths) -> Result<HubConfig, String> {
 }
 
 fn run_mode(paths: &HubPaths, inv: &Invocation) -> Result<u8, String> {
+    session::cleanup_stale_subst_drives(&paths.data);
     let mut config = config(paths)?;
     if !inv.libraries.is_empty() || inv.paths.iter().any(Option::is_some) {
         for dir in &inv.libraries {
