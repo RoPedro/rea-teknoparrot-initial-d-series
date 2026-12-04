@@ -6,6 +6,8 @@ All notable changes to this launcher. The format follows
 
 ## Unreleased
 
+## 0.6.11 - 2026-12-04
+
 ### Fixed
 
 - Windows / RingEdge: fixed `Initial D Arcade Stage 8 Infinity` crashing at
