@@ -612,6 +612,74 @@ fn the_controls_page_shows_the_wheel_and_live_steering_and_pedals() {
     assert!(says(&h, "View change: Y"));
 }
 
+#[test]
+fn a_127_button_wheel_remaps_axes_and_high_buttons_and_resets() {
+    use rea_launcher::wheel::{DeviceId, DeviceState, wizard};
+    let t = tempfile::tempdir().unwrap();
+    let mut h = hub(t.path());
+    let wheel_id = DeviceId {
+        name: "MOZA R3 Racing Wheel".into(),
+        vid: 0x346e,
+        pid: 0x0005,
+        guid: "030000006e3400000500000011010000".into(),
+    };
+    let resting = DeviceState {
+        axes: vec![0, 0, -32768, 32767],
+        buttons: vec![false; 127],
+    };
+    let profile = WheelProfile::guess(
+        wheel_id.clone(),
+        &resting,
+        Some((Button::GearUp, Button::GearDown)),
+    );
+    let mut snap = two_devices();
+    snap.devices[1].name = "MOZA R3 Racing Wheel".into();
+    h.state_mut().backend_mut().snapshot = snap;
+    h.state_mut().backend_mut().wheel_state = Some((profile, vec![(wheel_id, resting)]));
+    open_tab(&mut h, Tab::Controls);
+    assert!(says(&h, "Steer: AXIS 1. Change"));
+
+    // Remap Steer to axis 1 on the Moza R3 (shown 1-indexed as AXIS 2)
+    click_button(&mut h, "Steer: AXIS 1. Change");
+    assert!(says(&h, "Turn the wheel left or right"));
+    h.run_steps((wizard::WARM_UP_TICKS as usize) + 2);
+    h.state_mut().backend_mut().wheel_state.as_mut().unwrap().1[0]
+        .1
+        .axes[1] = 28_000;
+    h.run_steps(2);
+    h.state_mut().backend_mut().wheel_state.as_mut().unwrap().1[0]
+        .1
+        .axes[1] = 0;
+    h.run_steps(2);
+    assert!(says(&h, "Steer: AXIS 2. Saved."));
+
+    // Remap Shift up to button index 126 (shown 1-indexed as BUTTON 127)
+    click_button(&mut h, "Shift up: BUTTON 14. Change");
+    assert!(says(&h, "Press the wheel button for Shift up"));
+    h.run_steps((wizard::WARM_UP_TICKS as usize) + 2);
+    h.state_mut().backend_mut().wheel_state.as_mut().unwrap().1[0]
+        .1
+        .buttons[126] = true;
+    h.run_steps(2);
+    assert!(says(&h, "Shift up: BUTTON 127. Saved."));
+
+    let paths = crate::paths::in_dir(t.path());
+    let ini = std::fs::read_to_string(paths.wheel_file()).unwrap();
+    let saved_profile = WheelProfile::<Button>::from_cfg(&ini).unwrap();
+    assert_eq!(saved_profile.steer_axis, 1);
+    assert!(
+        saved_profile
+            .buttons
+            .iter()
+            .any(|(b, bind)| *b == Button::GearUp && bind.button == 126),
+        "{ini}"
+    );
+
+    click_button(&mut h, "Reset");
+    assert!(says(&h, "Back to the default wheel layout. Saved."));
+    assert!(!paths.wheel_file().exists());
+}
+
 // ------------------------------------------------------------ layout
 
 #[test]

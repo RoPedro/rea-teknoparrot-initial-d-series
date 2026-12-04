@@ -9,7 +9,9 @@ licenses/THIRD_PARTY.md
 licenses/SOURCES.txt
 licenses/Barlow-OFL.txt
 licenses/windowsarcadeloader-LICENSE.txt
+licenses/cabextract-LICENSE.txt
 licenses/SDL2-copyright.txt optional
+components/bin/cabextract x
 components/wal/arcade-launcher x
 components/wal/payloads/*
 components/wal/systemprofiles/*

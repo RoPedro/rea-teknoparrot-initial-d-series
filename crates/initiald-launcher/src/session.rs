@@ -50,6 +50,8 @@ pub struct Prepared {
     pub writable: Vec<PathBuf>,
     pub runtime: PathBuf,
     pub wal_root: PathBuf,
+    /// Bundled Linux helper binaries (`components/bin`, e.g. `cabextract`).
+    pub components_bin: PathBuf,
     /// Per-game card and progress saves folder (`<data>/saves/<slug>`).
     pub saves_dir: PathBuf,
     /// [`Game::first_start_marker`] in the runtime, when the game has one.
@@ -716,6 +718,9 @@ pub fn prepare(
     let places = Places {
         runtime: rt.clone(),
         wal_root: wal_root.clone(),
+        wheel: (game.route == Route::Lindbergh && display == Display::Screen)
+            .then(|| crate::input::lindbergh_wheel(paths))
+            .flatten(),
         naomi2_bios: config.paths[0].clone(),
         wal_port: free_wal_port(DEFAULT_WAL_PORT),
     };
@@ -760,6 +765,7 @@ pub fn prepare(
         writable: vec![paths.data.clone()],
         runtime: rt,
         wal_root,
+        components_bin: paths.components.join("bin"),
         saves_dir,
         first_start,
     })
@@ -918,6 +924,15 @@ fn session_argv(p: &Prepared) -> Vec<String> {
     command_line(plan, &p.libraries, &p.writable, bwrap, &user_home)
 }
 
+/// Prepends `dir` ahead of `current` in a `PATH` environment string.
+fn prepend_path(dir: &Path, current: Option<&std::ffi::OsStr>) -> Option<std::ffi::OsString> {
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(cur) = current.filter(|c| !c.is_empty()) {
+        paths.extend(std::env::split_paths(cur));
+    }
+    std::env::join_paths(paths).ok()
+}
+
 fn run_once(
     p: &Prepared,
     feed: &Feed,
@@ -937,6 +952,19 @@ fn run_once(
         } else {
             Stdio::null()
         });
+    if Host::current() == Host::Linux && p.components_bin.is_dir() {
+        let base = p
+            .plan
+            .game
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| std::ffi::OsString::from(v))
+            .or_else(|| std::env::var_os("PATH"));
+        if let Some(joined) = prepend_path(&p.components_bin, base.as_deref()) {
+            cmd.env("PATH", joined);
+        }
+    }
     writeln!(log.lock().unwrap(), "# {}", argv.join(" "))?;
     let tag = Tag::new("INITIALD_SESSION", p.runtime.to_string_lossy());
     let group = Group::spawn(&mut cmd, &tag).map_err(|e| match e.kind() {
@@ -1266,6 +1294,25 @@ mod host_tests {
         dp.set_readonly(false);
         fs::set_permissions(&dump_file, dp).unwrap();
     }
+
+    #[test]
+    fn prepend_path_puts_bundled_components_bin_first() {
+        let bin = Path::new("/pkg/components/bin");
+        let existing = std::env::join_paths(["/usr/local/bin", "/usr/bin"]).unwrap();
+        let joined = prepend_path(bin, Some(&existing)).unwrap();
+        let split: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(
+            split,
+            [
+                PathBuf::from("/pkg/components/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/usr/bin"),
+            ]
+        );
+        let only = prepend_path(bin, None).unwrap();
+        let split_only: Vec<PathBuf> = std::env::split_paths(&only).collect();
+        assert_eq!(split_only, [PathBuf::from("/pkg/components/bin")]);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1284,6 +1331,7 @@ mod tests {
         let places = Places {
             runtime: "/d/rt/id6".into(),
             wal_root: "/d/wal".into(),
+            wheel: None,
             naomi2_bios: None,
             wal_port: DEFAULT_WAL_PORT,
         };

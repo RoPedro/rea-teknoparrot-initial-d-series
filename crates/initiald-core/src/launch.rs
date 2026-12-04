@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rea_launcher::catalog::Host;
 
 use crate::catalog::{Game, Route};
-use crate::input::StickLayout;
+use crate::input::{Button, StickLayout};
 use rea_launcher::gamescope::{self, Size};
 
 use crate::settings::Settings;
@@ -75,11 +75,25 @@ pub struct Places {
     pub runtime: PathBuf,
     /// windowsarcadeloader's root (shared by every Windows game: prefix, links).
     pub wal_root: PathBuf,
+    /// The player's wheel, for the loaders that read it themselves.
+    pub wheel: Option<LindberghWheel>,
     /// The NAOMI 2 BIOS set, when the player has one.
     pub naomi2_bios: Option<PathBuf>,
     /// windowsarcadeloader's first port on 127.0.0.1 (its input server; the
     /// ALLS payloads' services above it).
     pub wal_port: u16,
+}
+
+/// The player's wheel as lindbergh-loader reads it (SDL joystick axes and
+/// buttons), loaded from `wheel.ini` or `WheelProfile::guess` before a
+/// Lindbergh game starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LindberghWheel {
+    pub guid: String,
+    pub steer_axis: usize,
+    pub gas: Option<(usize, bool)>,
+    pub brake: Option<(usize, bool)>,
+    pub buttons: Vec<(Button, u32)>,
 }
 
 pub fn game_size(game: &Game, s: &Settings) -> Size {
@@ -117,7 +131,8 @@ pub fn lindbergh_ini(size: Size, nic: &str) -> String {
 }
 
 /// lindbergh-loader's `controls.ini`: the launcher's pad layout for SDL game
-/// controllers, keyboard as a fallback.
+/// controllers, keyboard as a fallback, and the player's wheel when one was
+/// found.
 pub const LINDBERGH_CONTROLS: &str = "# Written by the launcher before every start.
 [Common]
 Test = KEY_T
@@ -141,6 +156,61 @@ P1_Steer = GC0_AXIS_LEFTX
 P1_Gas = GC0_AXIS_RIGHTTRIGGER
 P1_Brake = GC0_AXIS_LEFTTRIGGER
 ";
+
+pub fn lindbergh_controls(wheel: Option<&LindberghWheel>) -> String {
+    let Some(w) = wheel else {
+        return LINDBERGH_CONTROLS.to_string();
+    };
+    let axis =
+        |a: (usize, bool)| format!(", JOY0_AXIS_{}{}", a.0, if a.1 { "_INVERTED" } else { "" });
+    let btn = |target: Button| -> String {
+        let mut s = String::new();
+        for &(b, idx) in &w.buttons {
+            if b == target {
+                s.push_str(&format!(", JOY0_BUTTON_{idx}"));
+            }
+        }
+        s
+    };
+    let steer = format!(", JOY0_AXIS_{}", w.steer_axis);
+    let gas = w.gas.map(axis).unwrap_or_default();
+    let brake = w.brake.map(axis).unwrap_or_default();
+    format!(
+        "# Written by the launcher before every start.\n\
+         [ControllerGUIDs]\n\
+         P1_GUID = {guid}\n\
+         [Common]\n\
+         Test = KEY_T{test}\n\
+         P1_Coin = KEY_5, GC0_BUTTON_BACK{coin}\n\
+         P1_Start = KEY_1, GC0_BUTTON_START, GC0_BUTTON_A{start}\n\
+         P1_Service = KEY_S{service}\n\
+         [Driving]\n\
+         Up = GC0_BUTTON_DPAD_UP\n\
+         Down = GC0_BUTTON_DPAD_DOWN\n\
+         Left = GC0_BUTTON_DPAD_LEFT\n\
+         Right = GC0_BUTTON_DPAD_RIGHT\n\
+         P1_Steer_Left = KEY_Left\n\
+         P1_Steer_Right = KEY_Right\n\
+         P1_Gas_Digital = KEY_Up\n\
+         P1_Brake_Digital = KEY_Down\n\
+         ViewChange = KEY_V, GC0_BUTTON_Y{view}\n\
+         GearUp = KEY_A, GC0_BUTTON_RIGHTSHOULDER{up}\n\
+         GearDown = KEY_Z, GC0_BUTTON_LEFTSHOULDER{down}\n\
+         CardInsert = KEY_F7, GC0_BUTTON_X{card}\n\
+         P1_Steer = GC0_AXIS_LEFTX{steer}\n\
+         P1_Gas = GC0_AXIS_RIGHTTRIGGER{gas}\n\
+         P1_Brake = GC0_AXIS_LEFTTRIGGER{brake}\n",
+        guid = w.guid,
+        test = btn(Button::Test),
+        coin = btn(Button::Coin),
+        start = btn(Button::Start),
+        service = btn(Button::Service),
+        view = btn(Button::View),
+        up = btn(Button::GearUp),
+        down = btn(Button::GearDown),
+        card = btn(Button::Card),
+    )
+}
 
 pub fn flycast_cfg(render_h: u32) -> String {
     format!(
@@ -244,7 +314,10 @@ pub fn plan(
     let game_cmd = match game.route {
         Route::Lindbergh => {
             files.push((rt.join("lindbergh.ini"), lindbergh_ini(size, nic)));
-            files.push((rt.join("controls.ini"), LINDBERGH_CONTROLS.to_string()));
+            files.push((
+                rt.join("controls.ini"),
+                lindbergh_controls(places.wheel.as_ref()),
+            ));
             Command {
                 // the loader finds lindbergh.so next to the folder it starts in
                 program: c.lindbergh.join("lindbergh"),
@@ -381,6 +454,7 @@ mod tests {
         Places {
             runtime: PathBuf::from("/d/runtimes").join(slug),
             wal_root: "/d/wal".into(),
+            wheel: None,
             naomi2_bios: Some("/bios/naomi2.zip".into()),
             wal_port: 34100,
         }
@@ -505,6 +579,34 @@ mod tests {
         let rt = places("id5").runtime.to_string_lossy().into_owned();
         assert_eq!(arg_after(&p.game.args, "-g"), Some(rt));
         assert!(p.input_pipe.is_none());
+
+        let mut with_wheel = places("id5");
+        with_wheel.wheel = Some(LindberghWheel {
+            guid: "03000000de1600000010000011010000".into(),
+            steer_axis: 0,
+            gas: Some((2, true)),
+            brake: Some((3, false)),
+            buttons: vec![(Button::GearUp, 126), (Button::Start, 7)],
+        });
+        let pw = plan(
+            game(GameId::Id5),
+            Path::new("/lib/id5"),
+            &with_wheel,
+            &comps(),
+            &s,
+            "enp5s0",
+            false,
+            Host::Linux,
+        );
+        let controls = &pw.files[1].1;
+        assert!(controls.contains("P1_GUID = 03000000de1600000010000011010000"));
+        assert!(controls.contains("P1_Steer = GC0_AXIS_LEFTX, JOY0_AXIS_0"));
+        assert!(controls.contains("P1_Gas = GC0_AXIS_RIGHTTRIGGER, JOY0_AXIS_2_INVERTED"));
+        assert!(controls.contains("P1_Brake = GC0_AXIS_LEFTTRIGGER, JOY0_AXIS_3"));
+        assert!(controls.contains("GearUp = KEY_A, GC0_BUTTON_RIGHTSHOULDER, JOY0_BUTTON_126"));
+        assert!(
+            controls.contains("P1_Start = KEY_1, GC0_BUTTON_START, GC0_BUTTON_A, JOY0_BUTTON_7")
+        );
     }
 
     #[test]

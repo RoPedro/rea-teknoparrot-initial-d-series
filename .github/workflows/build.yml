@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   ci:
-    uses: akitaonrails/rea-launcher-sdk/.github/workflows/launcher-ci.yml@v0.12.7
+    uses: akitaonrails/rea-launcher-sdk/.github/workflows/launcher-ci.yml@v0.12.10
     with:
       concurrency-key: linux
       rust-target: ""
@@ -127,7 +127,7 @@ jobs:
         run: |
           cd dist/pkg
           ls -l *.tar.gz *.zip
-          for f in */initiald-launcher */components/wal/arcade-launcher; do
+          for f in */initiald-launcher */components/wal/arcade-launcher */components/bin/cabextract; do
             echo "$f: $(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
           done
           sh ../../sdk/packaging/smoke-package.sh InitialDLauncher-*-linux-x86_64 ../../packaging/allowlist-linux.txt
@@ -148,7 +148,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: akitaonrails/rea-launcher-sdk/.github/workflows/launcher-release.yml@v0.12.7
+    uses: akitaonrails/rea-launcher-sdk/.github/workflows/launcher-release.yml@v0.12.10
     with:
       package: initiald-launcher
       artifact-pattern: InitialDLauncher-*

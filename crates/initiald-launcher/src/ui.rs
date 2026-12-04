@@ -13,17 +13,17 @@ use initiald_core::input::Button;
 use initiald_core::settings::{self, Settings};
 use rea_launcher::catalog::{Host, Support};
 use rea_launcher::cfg::OptionSpec;
-use rea_launcher::hub::bindings::Bindings;
+use rea_launcher::hub::bindings::{Bindings, WheelRebind, WheelRebindStep, reset_wheel_file};
 use rea_launcher::hub::{HubConfig, HubPaths, Input};
 use rea_launcher::library::{self, HashCache, Library, Scan};
 use rea_launcher::log::Log;
 use rea_launcher::pad::PadNav;
-use rea_launcher::wheel::{Control, PadInput};
+use rea_launcher::wheel::{Control, PadInput, WheelProfile};
 use rea_launcher_native::feeder::{self, InputService};
 use rea_launcher_ui::egui::Color32;
 use rea_launcher_ui::hub::{
     self, ButtonView, ControlsView, Device, Found, HubBackend, HubGame, HubLayout, HubSpec,
-    HubTheme, HubWords, Note, Reporter, Scanner, Session,
+    HubTheme, HubWords, Note, Reporter, Scanner, Session, WheelCapture,
 };
 
 use crate::form::Form;
@@ -108,9 +108,14 @@ pub struct Launcher {
     pad: PadNav,
     /// The player's pad layout (`controls.cfg`).
     bindings: Bindings<Button>,
+    /// Active interactive wheel / pedal / button-box capture on Controls.
+    wheel_rebind: Option<WheelRebind<Button>>,
     /// The controllers the tests show instead of the input thread's.
     #[cfg(test)]
     snapshot: feeder::Snapshot,
+    /// Live wheel profile and raw device axes/buttons for headless tests.
+    #[cfg(test)]
+    wheel_state: Option<(WheelProfile<Button>, feeder::WheelLiveDevices)>,
     /// The session the tests start instead of a game's.
     #[cfg(test)]
     next: Option<Session>,
@@ -130,8 +135,11 @@ impl Launcher {
             input,
             pad: PadNav::with_repeat(Duration::from_millis(400), Duration::from_millis(120)),
             bindings: Bindings::new(initiald_core::input::default_pad_map()),
+            wheel_rebind: None,
             #[cfg(test)]
             snapshot: feeder::Snapshot::default(),
+            #[cfg(test)]
+            wheel_state: None,
             #[cfg(test)]
             next: None,
         }
@@ -160,6 +168,25 @@ impl Launcher {
             .as_ref()
             .map(InputService::snapshot)
             .unwrap_or_default()
+    }
+
+    fn wheel_state(&self) -> Option<(WheelProfile<Button>, feeder::WheelLiveDevices)> {
+        #[cfg(test)]
+        if let Some(s) = &self.wheel_state {
+            return Some(s.clone());
+        }
+        self.input.as_ref().and_then(InputService::wheel_state)
+    }
+
+    fn active_wheel(&self) -> Option<WheelProfile<Button>> {
+        let snap = self.snapshot();
+        let wheel_drives = snap
+            .driver
+            .and_then(|i| snap.devices.get(i))
+            .is_some_and(|d| d.kind == rea_launcher::wheel::Kind::Wheel);
+        wheel_drives
+            .then(|| self.wheel_state().map(|(p, _)| p))
+            .flatten()
     }
 }
 
@@ -318,7 +345,11 @@ impl HubBackend for Launcher {
     }
 
     fn controls(&self) -> ControlsView {
-        controls_view(&self.snapshot(), &self.bindings)
+        controls_view(
+            &self.snapshot(),
+            &self.bindings,
+            self.active_wheel().as_ref(),
+        )
     }
 
     fn pad(&mut self) -> Vec<Input> {
@@ -332,7 +363,11 @@ impl HubBackend for Launcher {
     }
 
     fn rebindable(&self) -> Vec<usize> {
-        self.bindings.rebindable()
+        if self.wheel_rebind_active() {
+            self.bindings.wheel_rebindable()
+        } else {
+            self.bindings.rebindable()
+        }
     }
 
     fn rebind(&mut self, row: usize, input: PadInput) -> Note {
@@ -342,16 +377,106 @@ impl HubBackend for Launcher {
     }
 
     fn reset_bindings(&mut self) -> Note {
+        if self.wheel_rebind_active() {
+            self.wheel_rebind = None;
+            let file = self.paths.wheel_file();
+            let done = reset_wheel_file(&file);
+            if let Some(i) = &self.input {
+                i.reset_wheel_profile();
+            }
+            #[cfg(test)]
+            if let Some((p, live)) = &mut self.wheel_state
+                && let Some((id, st)) = live.first()
+            {
+                *p = WheelProfile::guess(id.clone(), st, Some((Button::GearUp, Button::GearDown)));
+            }
+            return match done {
+                Ok(said) => Note::ok(said),
+                Err(e) => {
+                    self.log.error(&e);
+                    Note::error(e)
+                }
+            };
+        }
         let file = self.paths.controls_file();
         let done = self.bindings.reset_saved(&file);
         self.bindings_changed(done)
     }
+
+    fn wheel_rebind_active(&self) -> bool {
+        self.active_wheel().is_some()
+    }
+
+    fn start_wheel_rebind(&mut self, row: usize) -> Option<String> {
+        let (profile, live) = self.wheel_state()?;
+        let (rebind, prompt) = WheelRebind::start(&self.bindings, row, &profile, &live)?;
+        self.wheel_rebind = Some(rebind);
+        Some(prompt)
+    }
+
+    fn tick_wheel_rebind(&mut self, now_ms: u64) -> WheelCapture {
+        let Some((mut profile, live)) = self.wheel_state() else {
+            self.wheel_rebind = None;
+            return WheelCapture::Cancelled;
+        };
+        let Some(rebind) = self.wheel_rebind.as_mut() else {
+            return WheelCapture::Cancelled;
+        };
+        let file = self.paths.wheel_file();
+        match rebind.tick(now_ms, &self.bindings, &mut profile, &live, &file) {
+            WheelRebindStep::Waiting(prompt) => WheelCapture::Waiting(prompt),
+            WheelRebindStep::Saved(done) => {
+                self.wheel_rebind = None;
+                if let Some(i) = &self.input {
+                    i.set_wheel_profile(profile.clone());
+                }
+                #[cfg(test)]
+                if let Some((stored, _)) = &mut self.wheel_state {
+                    *stored = profile;
+                }
+                let note = match done {
+                    Ok(said) => Note::ok(said),
+                    Err(e) => {
+                        self.log.error(&e);
+                        Note::error(e)
+                    }
+                };
+                WheelCapture::Done(note)
+            }
+            WheelRebindStep::TimedOut => {
+                self.wheel_rebind = None;
+                WheelCapture::TimedOut
+            }
+            WheelRebindStep::Disconnected => {
+                self.wheel_rebind = None;
+                WheelCapture::Cancelled
+            }
+        }
+    }
+
+    fn cancel_wheel_rebind(&mut self) {
+        self.wheel_rebind = None;
+    }
 }
 
 /// The Controls page and the top bar from the input thread's snapshot and
-/// the player's pad layout.
-fn controls_view(snap: &feeder::Snapshot, bindings: &Bindings<Button>) -> ControlsView {
-    let layout = bindings.layout();
+/// the player's pad or wheel layout.
+fn controls_view(
+    snap: &feeder::Snapshot,
+    bindings: &Bindings<Button>,
+    wheel: Option<&WheelProfile<Button>>,
+) -> ControlsView {
+    let (layout, layout_note) = match wheel {
+        Some(profile) => (
+            bindings.wheel_layout(profile),
+            "Click Change beside any axis or button to remap it on your wheel, pedals or button box."
+                .into(),
+        ),
+        None => (
+            bindings.layout(),
+            "A wheel steers with its wheel and pedals, and its paddles shift.".into(),
+        ),
+    };
     let c = &snap.controls;
     ControlsView {
         error: snap.error.clone(),
@@ -365,7 +490,7 @@ fn controls_view(snap: &feeder::Snapshot, bindings: &Bindings<Button>) -> Contro
             .collect(),
         driver: snap.driver,
         layout,
-        layout_note: "A wheel steers with its wheel and pedals, and its paddles shift.".into(),
+        layout_note,
         steer: c.steer,
         accel: c.accel,
         brake: c.brake,

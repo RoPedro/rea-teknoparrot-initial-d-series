@@ -47,7 +47,7 @@ if [ "$os" = linux ]; then
 	bin=$root/dist/linux
 	[ -f "$bin/initiald-launcher" ] || die "missing $bin/initiald-launcher - build it first"
 	[ -f "$bin/lib/libSDL2-2.0.so.0" ] || die "missing $bin/lib/libSDL2-2.0.so.0"
-	"$root/scripts/build-components.sh" "$comps" wal runner winetricks shaders assets
+	"$root/scripts/build-components.sh" "$comps" wal runner winetricks cabextract shaders assets
 	install -m 755 "$bin/initiald-launcher" "$out/initiald-launcher"
 	cp "$root/packaging/appimage/initiald-launcher.png" "$out/initiald-launcher.png"
 	cp "$root/packaging/appimage/initiald-launcher.desktop" "$out/initiald-launcher.desktop"
@@ -57,6 +57,9 @@ if [ "$os" = linux ]; then
 	copy_wal arcade-launcher
 	cp -r "$comps/runner" "$out/components/runner"
 	install -m 755 "$comps/winetricks" "$out/components/winetricks"
+	mkdir -p "$out/components/bin"
+	install -m 755 "$comps/bin/cabextract" "$out/components/bin/cabextract"
+	cp "$comps/bin/cabextract-LICENSE.txt" "$out/licenses/cabextract-LICENSE.txt"
 	# the first-use build of lindbergh-loader (Initial D 4 and 5)
 	mkdir -p "$out/scripts" "$out/patches"
 	install -m 755 "$root/scripts/build-components.sh" "$root/scripts/lindbergh-in-container.sh" "$out/scripts/"

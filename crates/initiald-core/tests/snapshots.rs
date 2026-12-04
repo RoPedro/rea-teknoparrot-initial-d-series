@@ -135,6 +135,7 @@ fn every_plan_of_every_game() {
                 let places = Places {
                     runtime: PathBuf::from("/d/runtimes").join(g.slug),
                     wal_root: "/d/wal".into(),
+                    wheel: None,
                     naomi2_bios: bios.then(|| "/bios/naomi2.zip".into()),
                     wal_port: 33700,
                 };
@@ -166,6 +167,7 @@ fn every_look_of_one_game_per_route() {
         let places = Places {
             runtime: PathBuf::from("/d/runtimes").join(g.slug),
             wal_root: "/d/wal".into(),
+            wheel: None,
             naomi2_bios: Some("/bios/naomi2.zip".into()),
             wal_port: 33700,
         };

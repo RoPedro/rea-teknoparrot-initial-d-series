@@ -6,6 +6,30 @@ All notable changes to this launcher. The format follows
 
 ## Unreleased
 
+### Added
+
+- Racing wheels (`rea-launcher-sdk v0.12.10`): when a racing wheel drives the
+  car, the Controls tab now displays its live wheel layout (`Steer`, `Gas`,
+  `Brake`, and every cabinet button) with interactive remapping across all 128
+  SDL / `DIJOYSTATE2` buttons (such as 127-button Moza R3 bases), steering and
+  pedal axes, and separate USB pedal sets or button boxes (`Source::Aux`),
+  saving to `wheel.ini` and passing the mapped wheel axes and buttons to
+  `lindbergh-loader` for Stage 4 and Stage 5 as well as `windowsarcadeloader`
+  ([#31](https://github.com/akitaonrails/rea-teknoparrot-initial-d-series/issues/31)).
+
+### Fixed
+
+- Initial D THE ARCADE Season 5: bypassed three secondary `IndRun.dll`
+  anti-tamper checks (`0x0e8a1`, `0x1c54c`, `0x2876f`) that multiplied car
+  turn rate by `0.67` roughly halfway through a race on non-ALLS PCs
+  ([#23](https://github.com/akitaonrails/rea-teknoparrot-initial-d-series/issues/23),
+  [#30](https://github.com/akitaonrails/rea-teknoparrot-initial-d-series/pull/30);
+  contributed by `@anreren`).
+- Linux / SteamOS: bundled `cabextract 1.11` inside the Linux package
+  (`components/bin/cabextract`) and prepended it to session `PATH` so
+  `winetricks xact` succeeds out of the box on SteamOS and Steam Machine
+  installs without requiring a system `cabextract` package.
+
 ## 0.6.11 - 2026-12-04
 
 ### Fixed

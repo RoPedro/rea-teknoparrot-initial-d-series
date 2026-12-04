@@ -41,6 +41,7 @@ fn every_command_line() {
         let places = Places {
             runtime: Path::new("/d/runtimes").join(g.slug),
             wal_root: "/d/wal".into(),
+            wheel: None,
             naomi2_bios: Some("/bios/naomi2.zip".into()),
             wal_port: DEFAULT_WAL_PORT,
         };

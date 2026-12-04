@@ -134,8 +134,7 @@ ran into setting these games up, especially on Linux (details in
 ## What you need
 
 **Linux:** gamescope and bubblewrap (`bwrap`); Flycast, for Ver. 1 to 3;
-a Vulkan driver, 32-bit OpenGL, and `cabextract` (winetricks installs the
-games' Windows sound with it, once); for Initial D 4 and 5, git and docker
+a Vulkan driver and 32-bit OpenGL; for Initial D 4 and 5, git and docker
 or podman (the first Play of either builds lindbergh-loader on your
 computer, a few minutes, once).
 

@@ -9,6 +9,8 @@
 #               LLD and mono's mcs); not rebuilt while its commit and patches are unchanged
 #   runner/     GE-Proton 11-16
 #   winetricks  windowsarcadeloader installs native XAudio with it
+#   bin/        cabextract 1.11 (GPL-3.0), so winetricks' xact verb works on SteamOS / Linux
+#               without a host cabextract package
 #   flycast/    Flycast for Windows (GPL-2.0) and its licence
 #   vcredist/   Microsoft's Visual C++ 2008 SP1 Redistributable (x86), Microsoft's own download
 #               (signed by Microsoft): Initial D 6, 7 and 8 on Windows need it, the launcher
@@ -20,12 +22,12 @@
 #   art/        the window's original illustrations
 # The downloads are pinned in packaging/components.pins and fetched through the SDK's
 # sdk/packaging/pins.sh (checked by SHA-256; a download cut short is never used).
-# usage: scripts/build-components.sh <components dir> [lindbergh|wal|runner|winetricks|flycast|vcredist|directx|shaders|assets ...]
+# usage: scripts/build-components.sh <components dir> [lindbergh|wal|runner|winetricks|cabextract|flycast|vcredist|directx|shaders|assets ...]
 # LAUNCHER_FEATURES: passed to windowsarcadeloader's build (packages: sdl3/build-from-source-static)
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mkdir -p "$1" && cd "$1" && pwd); shift
-parts=${*:-lindbergh wal runner winetricks shaders assets}
+parts=${*:-lindbergh wal runner winetricks cabextract shaders assets}
 work="$out/.build"; mkdir -p "$work"
 
 LINDBERGH_REPO=https://github.com/lindbergh-loader/lindbergh-loader
@@ -99,13 +101,26 @@ vcredist)
 directx)
   # DirectX's own way to ship a part of it: DXSETUP installs the cabinets beside it
   f=$(fetch directx)
-  command -v cabextract >/dev/null || { echo "directx: needs cabextract" >&2; exit 1; }
+  cab_bin=$(command -v cabextract || true)
+  [ -n "$cab_bin" ] || cab_bin="$out/bin/cabextract"
+  [ -x "$cab_bin" ] || { echo "directx: needs cabextract" >&2; exit 1; }
   rm -rf "$out/directx"; mkdir -p "$out/directx"
   # one file per call: cabextract before 1.10 (Debian bookworm's 1.9) keeps only the last -F
   for n in DXSETUP.exe DSETUP.dll dsetup32.dll dxdllreg_x86.cab dxupdate.cab Nov2008_XAudio_x86.cab; do
-    cabextract -q -d "$out/directx" -F "$n" "$f"
+    "$cab_bin" -q -d "$out/directx" -F "$n" "$f"
   done
   [ "$(find "$out/directx" -type f | wc -l)" -eq 6 ] || { echo "directx: unexpected contents" >&2; exit 1; }
+  ;;
+cabextract)
+  if [ ! -x "$out/bin/cabextract" ]; then
+    f=$(fetch cabextract)
+    rm -rf "$work/cabextract-1.11"
+    tar -xzf "$f" -C "$work"
+    (cd "$work/cabextract-1.11" && ./configure --quiet && make -s -j"$(nproc 2>/dev/null || echo 2)")
+    mkdir -p "$out/bin"
+    install -m 755 "$work/cabextract-1.11/cabextract" "$out/bin/cabextract"
+    cp "$work/cabextract-1.11/COPYING" "$out/bin/cabextract-LICENSE.txt"
+  fi
   ;;
 runner)
   f=$(fetch runner)
