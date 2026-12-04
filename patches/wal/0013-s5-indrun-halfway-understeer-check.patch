@@ -1,0 +1,21 @@
+diff --git a/systemprofiles/alls/initial-d-the-arcade-season-5.yaml b/systemprofiles/alls/initial-d-the-arcade-season-5.yaml
+--- a/systemprofiles/alls/initial-d-the-arcade-season-5.yaml
++++ b/systemprofiles/alls/initial-d-the-arcade-season-5.yaml
+@@ -113,7 +113,16 @@
+   # car table overflow (+0xf20, 0x18-byte entries from +0x128) kept: the count capped at 4 by a
+   # jump to the .text tail (+0x87f00), set rather than added (+0x7605e), the in-race refill
+   # skipped (+0x766d5 je -> jmp).
+-  WAL_PATCHES: "0x6e23af:B001909090,0x6e241d:B001909090,IndRun.dll!0x74c98:9090,IndRun.dll!0x87f00:4983FE600F832EE2FEFF488B73304885F6E9D7E0FEFF,IndRun.dll!0x75fe6:E9151F01009090,IndRun.dll!0x7605e:41FFC445892041C70701000000,IndRun.dll!0x766d5:EB,IndRun.dll!0x7938c:7435,IndRun.dll!0x704b0:31C0C3"
++  # Mid-race anti-tamper penalties (activate once course progress +0x1d0 passes +0x4bc, ~50%):
++  # 1) +0x0e8a1 computes car+0x50d0 = (+0x428)/2 - (+0x424)/3 + 0x739664; when != 1 it sets
++  #    +0x7d4 = 1 and causes +0x1c54c to multiply steering/grip fields (+0x54ec/+0x54f4) by 0.67
++  #    and a second penalty factor every tick. Force r9d = 1 (+0x0e8a1: mov r9d,1; nop) and
++  #    skip the +0x1c54c penalty block (+0x1c54c: jmp +0x1c5e0; nop).
++  # 2) +0x2876f checks 5 cabinet flags copied to the car (+0x508c cwd not X:\, +0x5090
++  #    GetSystemMetrics(SM_CMOUSEBUTTONS) != 0, +0x5094/+0x5098 non-ALLS host/user, +0x509c date)
++  #    and adds +0.05/tick to the understeer/grip-loss accumulator (+0x8b8). Skip it
++  #    (+0x2876f: jmp +0x28820; nop).
++  WAL_PATCHES: "0x6e23af:B001909090,0x6e241d:B001909090,IndRun.dll!0x74c98:9090,IndRun.dll!0x0e8a1:41B90100000090,IndRun.dll!0x1c54c:E98F00000090,IndRun.dll!0x2876f:E9AC00000090,IndRun.dll!0x87f00:4983FE600F832EE2FEFF488B73304885F6E9D7E0FEFF,IndRun.dll!0x75fe6:E9151F01009090,IndRun.dll!0x7605e:41FFC445892041C70701000000,IndRun.dll!0x766d5:EB,IndRun.dll!0x7938c:7435,IndRun.dll!0x704b0:31C0C3"
+   # IndRun.dll!0x7938c (je) skips the null goal table; 0x704b0 (the Actor Aborted event) returns.
+   # Story races ending seconds after the start (RetireRace(1) around the lights spent the race
+   # clock): payload indstate.rs, on Season 5's IndRun by itself
