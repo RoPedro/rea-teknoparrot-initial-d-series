@@ -1,7 +1,7 @@
 # The downloads scripts/build-components.sh puts in a package, in
 # rea-launcher-sdk pins.sh format (sdk/packaging/pins.sh): name url sha256.
 # A download cut short is never used, a cached one is reused.
-runner https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-13/GE-Proton11-13-x86_64.tar.gz 2761e8efec78e37f12812269d6157c3dd52f8bfed34568a2d4fcac3ca1b9ff22
+runner https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-16/GE-Proton11-16-x86_64.tar.gz dc417e33fe61216e69bae03bea13cc0dba6296909c4ebfd8b165ce62f01cdf6d
 winetricks https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks 431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b
 flycast-win https://github.com/flyinghead/flycast/releases/download/v2.7/flycast-win64-2.7.zip 7edf489ba6b3053703a18ce8233767eb71a2d89e4bda0421b312c2167a739161
 # Flycast's licence (GPL-2.0), shipped with its Windows build

@@ -5,9 +5,8 @@
 # `name` is a pin in packaging/components.pins whose url is a file that
 # owner/repo's releases upload. Moving a pin stays a human decision, made
 # after playing with the new release.
-# Each prefix is the pinned file's whole name: GE-Proton's releases upload
-# other files first (GE-Proton11-13-aarch64.sha512sum), which a shorter
-# prefix matched, a false update every week. A new release shows up as
-# "no asset starting with …", which opens the issue all the same.
-runner GloriousEggroll/proton-ge-custom GE-Proton11-13-x86_64.tar.gz
-flycast-win flyinghead/flycast flycast-win64-2.7.zip
+# Wildcard patterns select the right architecture archive: GE-Proton uploads
+# aarch64 and .sha512sum files first, so `GE-Proton*-x86_64.tar.gz` matches
+# only the x86_64 runner tarball.
+runner GloriousEggroll/proton-ge-custom GE-Proton*-x86_64.tar.gz
+flycast-win flyinghead/flycast flycast-*-*.zip

@@ -6,6 +6,26 @@ All notable changes to this launcher. The format follows
 
 ## Unreleased
 
+### Fixed
+
+- Windows / RingEdge: fixed `Initial D Arcade Stage 8 Infinity` crashing at
+  `exe+0x7096ce` (`seqInitWheel`) and running uncapped on Windows PCs with
+  security hooks or overlays such as Comodo `guard32.dll`
+  ([#29](https://github.com/akitaonrails/rea-teknoparrot-initial-d-series/issues/29)).
+  `patches/wal/0012` chains onto existing hot patches, adds `HeapAlloc` and
+  `HeapReAlloc` IAT zeroing hooks across the game executable and C runtimes
+  (`msvcr90.dll`, `msvcrt.dll`, `ucrtbase.dll`) so `WAL_RINGEDGE_ZERO_HEAP=1`
+  always zeroes allocated memory even when `ntdll.dll!RtlAllocateHeap` cannot
+  be hot-patched, detects NVIDIA GPUs on native Windows via
+  `EnumDisplayDevicesW` (`VEN_10DE`) so `WAL_RINGEDGE_CG_FIX=auto` leaves
+  native NVIDIA Cg shaders untouched, and adds a 60 FPS cabinet frame limiter
+  (`WAL_RINGEDGE_MAX_FPS=60`) with `SwapBuffers` IAT fallback for Stage 6 AA,
+  Stage 7 AAX, and Stage 8 Infinity.
+
+### Changed
+
+- Updated bundled Linux Wine runner from `GE-Proton11-13` to `GE-Proton11-16` ([#17](https://github.com/akitaonrails/rea-teknoparrot-initial-d-series/issues/17)).
+
 ## 0.6.10 - 2026-12-03
 
 ### Fixed
